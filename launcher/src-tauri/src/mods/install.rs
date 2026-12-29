@@ -637,22 +637,25 @@ pub(crate) fn installed_target(root: &Path, rel: &str) -> Result<PathBuf> {
 /// VISE loads its plugins from `plugins\`, so as on the Mods page an `.asi` it would load that
 /// lies in `mods\` itself goes there, with the settings named after it.
 pub(crate) fn send_to_plugins(items: &mut [Item]) -> Result<()> {
-    move_to_plugins(items, |file| Ok(super::pe::vise_plugin(file)?))
+    move_to_plugins(items, |_, file| Ok(super::pe::vise_plugin(file)?))
 }
 
-/// With VISE installed, ViceHook plugins load from `plugins\` too. Without it ViceHook reads
-/// them from `mods\`, so they stay.
-pub(crate) fn send_hook_plugins(root: &Path, items: &[Item]) -> Result<Vec<Item>> {
+/// An `.asi` follows the copy that `plugins\` has, or had from this mod (`owned`; it may be
+/// switched off now), so that there is only ever one. With VISE installed, ViceHook plugins go
+/// there too; without it ViceHook reads them from `mods\`.
+pub(crate) fn follow_plugins(root: &Path, items: &[Item], owned: &[&str]) -> Result<Vec<Item>> {
     let mut items = items.to_vec();
     let vise = [root.to_owned(), root.join("native")]
         .iter()
         .any(|dir| dir.join("vise_core.dll").is_file());
-    if !vise {
-        return Ok(items);
-    }
-    move_to_plugins(&mut items, |file| {
-        Ok(super::pe::inspect(file)?
-            .is_ok_and(|needs| needs.iter().any(|dll| same(dll, "vicehook.dll"))))
+    move_to_plugins(&mut items, |name, file| {
+        let there = format!("plugins/{name}");
+        if root.join("plugins").join(name).is_file() || owned.iter().any(|path| same(path, &there)) {
+            return Ok(true);
+        }
+        Ok(vise
+            && super::pe::inspect(file)?
+                .is_ok_and(|needs| needs.iter().any(|dll| same(dll, "vicehook.dll"))))
     })?;
     let mut seen = HashSet::new();
     for item in &items {
@@ -661,7 +664,10 @@ pub(crate) fn send_hook_plugins(root: &Path, items: &[Item]) -> Result<Vec<Item>
     Ok(items)
 }
 
-fn move_to_plugins(items: &mut [Item], is_plugin: impl Fn(&Path) -> Result<bool>) -> Result<()> {
+fn move_to_plugins(
+    items: &mut [Item],
+    is_plugin: impl Fn(&str, &Path) -> Result<bool>,
+) -> Result<()> {
     let loose = |rel: &str| {
         let name = rel.strip_prefix("mods/")?;
         (!name.contains('/')).then(|| name.to_owned())
@@ -671,7 +677,7 @@ fn move_to_plugins(items: &mut [Item], is_plugin: impl Fn(&Path) -> Result<bool>
     for item in items.iter() {
         if let Some(name) = loose(&item.rel)
             && has_extension(&name, &["asi"])
-            && is_plugin(&item.from).with_context(|| format!("{name} could not be read"))?
+            && is_plugin(&name, &item.from).with_context(|| format!("{name} could not be read"))?
         {
             plugins.extend(stem(&name));
         }

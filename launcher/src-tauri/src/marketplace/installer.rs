@@ -29,7 +29,7 @@ use super::{
 };
 use crate::mods::install::{
     SETTINGS, Step, Undo, check_writable, copy, has_extension, installed_target, move_to_removed,
-    same, send_hook_plugins,
+    follow_plugins, same,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,10 +231,15 @@ pub fn install(
     let root = &places.root;
     let mods_dir = root.join("mods");
     check_writable(&mods_dir)?;
-    let items = send_hook_plugins(root, &unpacked.items)?;
     let mut manifest = Manifest::read(&places.manifest)?;
     let key = &new.own.item.key;
     let old = manifest.at(places, key).map(|at| manifest.mods[at].clone());
+    let owned: Vec<&str> = old
+        .iter()
+        .flat_map(|old| &old.files)
+        .map(|file| file.path.as_str())
+        .collect();
+    let items = follow_plugins(root, &unpacked.items, &owned)?;
     let enabled = match &old {
         Some(old) => old.enabled()?.unwrap_or(true),
         None => true,
@@ -792,6 +797,31 @@ mod tests {
         bench.put(7, "1.0", &[("Cash.asi", &plugin)], true).unwrap();
         assert_eq!(bench.read("plugins/Cash.asi"), plugin);
         assert!(!bench.has("mods/Cash.asi"));
+    }
+
+    #[test]
+    fn an_asi_follows_the_copy_in_plugins() {
+        let bench = Bench::new();
+        let plain = sample::dll(&[]);
+        bench.write("plugins/Dial.asi", b"by hand");
+        let report = bench.put(7, "1.0", &[("Dial.asi", &plain)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Dial.asi".into(),
+                owner: None
+            }]
+        );
+        bench.put(7, "1.0", &[("Dial.asi", &plain)], true).unwrap();
+        assert_eq!(bench.read("plugins/Dial.asi"), plain);
+        assert!(!bench.has("mods/Dial.asi"));
+
+        // Switched off, nothing is in plugins, and the update still belongs there.
+        set_enabled(&bench.places, &key(7), false).unwrap();
+        bench.put(7, "2.0", &[("Dial.asi", &plain)], false).unwrap();
+        set_enabled(&bench.places, &key(7), true).unwrap();
+        assert!(bench.has("plugins/Dial.asi"));
+        assert!(!bench.has("mods/Dial.asi"));
     }
 
     #[test]
