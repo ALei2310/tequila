@@ -51,7 +51,8 @@ share them with another launcher for example. Links inside them are not written 
 linked folders on one drive: switching a marketplace mod off moves its files into `mods\`.
 
 An `.asi` that exports `vise_plugin_init` is installed into `plugins\`, by the marketplace as by
-**Add files…**, with the `.ini`, `.json` or `.toml` named after it.
+**Add files…**, with the `.ini`, `.json` or `.toml` named after it. Where VISE is installed, the
+marketplace does the same with an `.asi` that loads `ViceHook.dll`.
 
 ## VISE
 

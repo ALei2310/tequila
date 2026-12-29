@@ -637,6 +637,31 @@ pub(crate) fn installed_target(root: &Path, rel: &str) -> Result<PathBuf> {
 /// VISE loads its plugins from `plugins\`, so as on the Mods page an `.asi` it would load that
 /// lies in `mods\` itself goes there, with the settings named after it.
 pub(crate) fn send_to_plugins(items: &mut [Item]) -> Result<()> {
+    move_to_plugins(items, |file| Ok(super::pe::vise_plugin(file)?))
+}
+
+/// With VISE installed, ViceHook plugins load from `plugins\` too. Without it ViceHook reads
+/// them from `mods\`, so they stay.
+pub(crate) fn send_hook_plugins(root: &Path, items: &[Item]) -> Result<Vec<Item>> {
+    let mut items = items.to_vec();
+    let vise = [root.to_owned(), root.join("native")]
+        .iter()
+        .any(|dir| dir.join("vise_core.dll").is_file());
+    if !vise {
+        return Ok(items);
+    }
+    move_to_plugins(&mut items, |file| {
+        Ok(super::pe::inspect(file)?
+            .is_ok_and(|needs| needs.iter().any(|dll| same(dll, "vicehook.dll"))))
+    })?;
+    let mut seen = HashSet::new();
+    for item in &items {
+        ensure!(seen.insert(item.rel.to_lowercase()), "The mod holds {} twice", item.rel);
+    }
+    Ok(items)
+}
+
+fn move_to_plugins(items: &mut [Item], is_plugin: impl Fn(&Path) -> Result<bool>) -> Result<()> {
     let loose = |rel: &str| {
         let name = rel.strip_prefix("mods/")?;
         (!name.contains('/')).then(|| name.to_owned())
@@ -646,8 +671,7 @@ pub(crate) fn send_to_plugins(items: &mut [Item]) -> Result<()> {
     for item in items.iter() {
         if let Some(name) = loose(&item.rel)
             && has_extension(&name, &["asi"])
-            && super::pe::vise_plugin(&item.from)
-                .with_context(|| format!("{name} could not be read"))?
+            && is_plugin(&item.from).with_context(|| format!("{name} could not be read"))?
         {
             plugins.extend(stem(&name));
         }
