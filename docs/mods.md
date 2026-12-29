@@ -46,6 +46,10 @@ when a change starts; a link created while it runs is not seen. Mod file names t
 reserves for devices (`CON`, `NUL`, `COM1`, `LPT1` and so on) or that end in a dot or a space
 are refused.
 
+`mods`, `plugins` and `scripts` themselves may be links or junctions to folders elsewhere, to
+share them with another launcher for example. Links inside them are not written through. Keep
+linked folders on one drive: switching a marketplace mod off moves its files into `mods\`.
+
 ## VISE
 
 The VISE runner appears under **Mods > Installed** in the launcher as a switch that is **off** by

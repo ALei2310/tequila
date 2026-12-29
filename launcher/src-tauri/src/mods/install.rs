@@ -587,6 +587,53 @@ pub(crate) fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A junction needs no administrator rights, unlike a symlink.
+#[cfg(all(test, windows))]
+pub(crate) fn junction(link: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "no junction at {}", link.display());
+}
+
+/// Whether `root/name` is a `mods`, `plugins` or `scripts` folder that the
+/// player keeps elsewhere and linked in, such as to share it with another
+/// launcher. Such a link may be followed; one into the game folder may not.
+pub(crate) fn linked_content_folder(root: &Path, name: &str) -> Result<bool> {
+    let folder = root.join(name);
+    if !["mods", "plugins", "scripts"]
+        .iter()
+        .any(|content| same(content, name))
+        || !folder
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Ok(false);
+    }
+    let real = fs::canonicalize(&folder)
+        .with_context(|| format!("{} is a link that leads nowhere", folder.display()))?;
+    ensure!(
+        real.is_dir() && larp_modman::game_folder_of(&real).is_none(),
+        "{} must lead to a folder outside the game folder",
+        folder.display()
+    );
+    Ok(true)
+}
+
+/// `target` from the installation folder, through a linked content folder.
+pub(crate) fn installed_target(root: &Path, rel: &str) -> Result<PathBuf> {
+    if let Some((folder, rest)) = rel.split_once('/')
+        && linked_content_folder(root, folder)?
+    {
+        return target(&root.join(folder), rest);
+    }
+    target(root, rel)
+}
+
 pub(crate) fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
     let parent = target.parent().context("No folder to copy into")?;
     let missing: Vec<PathBuf> = parent

@@ -70,7 +70,11 @@ fn root_of(dir: &Path) -> Result<&Path> {
 fn check(root: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(install::safe_path(rel)? == rel, "Invalid relative path");
     let mut path = root.to_path_buf();
-    for part in rel.split('/') {
+    for (depth, part) in rel.split('/').enumerate() {
+        if depth == 0 && install::linked_content_folder(root, part)? {
+            path.push(part);
+            continue;
+        }
         path.push(part);
         match path.symlink_metadata() {
             Ok(meta) => {
@@ -1465,6 +1469,56 @@ mod tests {
         fs::write(dir.join("pack/bin/plugins/sample.ini"), "preset").unwrap();
         fs::write(dir.join("pack/installer.cmd"), "skip").unwrap();
         dir
+    }
+    #[cfg(windows)]
+    #[test]
+    fn content_folders_linked_from_elsewhere_are_used() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let (root, shared) = (t.path().join("tequila"), t.path().join("shared"));
+        for name in ["mods", "plugins", "scripts"] {
+            install::junction(&root.join(name), &shared.join(name));
+        }
+        add(&root, &[sample(t.path(), "one")], false, None)?;
+        let lib = read(&root)?;
+        let files: Vec<_> = lib.packages[&lib.last].files.keys().cloned().collect();
+        assert!(files.iter().any(|rel| rel.starts_with("scripts/")));
+        assert!(files.iter().all(|rel| shared.join(rel).is_file()));
+        assert_eq!(overview(&root.join("mods")).error, "");
+        action(&root, "toggle", &lib.last, "")?;
+        assert!(!shared.join("scripts/example.luau").exists());
+        action(&root, "toggle", &lib.last, "")?;
+        assert!(files.iter().all(|rel| shared.join(rel).is_file()));
+        for name in ["mods", "plugins", "scripts"] {
+            assert!(root.join(name).symlink_metadata()?.file_type().is_symlink());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn links_below_a_content_folder_or_into_the_game_are_refused() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("tequila");
+        let game = t.path().join("game");
+        fs::create_dir_all(&game)?;
+        fs::write(game.join(larp_modman::GAME_EXE), b"game")?;
+        install::junction(
+            &root.join("plugins").join("sub"),
+            &t.path().join("elsewhere"),
+        );
+        install::junction(&root.join("scripts"), &game.join("scripts"));
+        install::junction(&root.join("mods"), &t.path().join("gone"));
+        fs::remove_dir(t.path().join("gone"))?;
+        install::junction(&root.join("native"), &t.path().join("native"));
+        for rel in [
+            "plugins/sub/a.ini",
+            "scripts/a.luau",
+            "mods/a.asi",
+            "native/mods/a.asi",
+        ] {
+            assert!(check(&root, rel).is_err(), "{rel}");
+            assert!(install::installed_target(&root, rel).is_err(), "{rel}");
+        }
+        Ok(())
     }
     #[test]
     fn auto_vise_routes_by_export_and_keeps_settings() -> Result<()> {

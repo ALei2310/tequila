@@ -28,7 +28,8 @@ use super::{
     },
 };
 use crate::mods::install::{
-    SETTINGS, Step, Undo, check_writable, copy, has_extension, move_to_removed, same, target,
+    SETTINGS, Step, Undo, check_writable, copy, has_extension, installed_target, move_to_removed,
+    same,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,14 +133,14 @@ impl Entry {
 
     /// Where a file is now, and whether that is its place as an enabled one.
     fn locate(&self, path: &str) -> Result<Option<(PathBuf, bool)>> {
-        let own = target(&self.root, path)?;
+        let own = installed_target(&self.root, path)?;
         if own.is_file() {
             return Ok(Some((own, true)));
         }
         let Some(waiting) = self.waiting(path) else {
             return Ok(None);
         };
-        let waiting = target(&self.root, &waiting)?;
+        let waiting = installed_target(&self.root, &waiting)?;
         Ok(waiting.is_file().then_some((waiting, false)))
     }
 
@@ -280,7 +281,7 @@ pub fn install(
     for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
         let waiting = listed(&item.rel).map(|name| format!("mods/{DISABLED_DIR}/{name}"));
         for place in std::iter::once(item.rel.clone()).chain(waiting) {
-            let path = target(root, &place)?;
+            let path = installed_target(root, &place)?;
             if path.symlink_metadata().is_err() {
                 continue;
             }
@@ -323,8 +324,14 @@ pub fn install(
         if kept.iter().any(|path| same(path, &item.rel)) {
             continue;
         }
-        copy(root, item, &target(root, &item.rel)?, false, &mut undo)
-            .with_context(|| format!("Copying {}", item.rel))?;
+        copy(
+            root,
+            item,
+            &installed_target(root, &item.rel)?,
+            false,
+            &mut undo,
+        )
+        .with_context(|| format!("Copying {}", item.rel))?;
     }
     if !enabled {
         switch(&entry, false, &mut undo)?;
@@ -471,7 +478,7 @@ fn switch(entry: &Entry, enabled: bool, undo: &mut Undo) -> Result<()> {
             continue;
         }
         let place = if enabled { &file.path } else { &waiting };
-        let to = target(&entry.root, place)?;
+        let to = installed_target(&entry.root, place)?;
         ensure!(
             to.symlink_metadata().is_err(),
             "{place} is there already. Remove one of the two on the Mods page"
@@ -511,7 +518,7 @@ fn remove_empty(root: &Path, folders: &[String]) {
     for folder in folders.into_iter().rev() {
         // (Read back from a file: checked again, and never followed as a link.)
         if check_place(&format!("{folder}/x")).is_ok()
-            && let Ok(path) = target(root, folder)
+            && let Ok(path) = installed_target(root, folder)
         {
             let _ = fs::remove_dir(path);
         }
@@ -717,6 +724,31 @@ mod tests {
         assert_eq!(bench.tree(), before);
         assert_eq!(bench.read("saves/slot1"), b"save");
         assert!(uninstall(&bench.places, &key(7)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_content_folders_stay_linked() {
+        let bench = Bench::new();
+        let shared = bench.tmp.path().join("shared");
+        for name in ["mods", "plugins", "scripts"] {
+            mods::install::junction(&bench.places.root.join(name), &shared.join(name));
+        }
+        let one = sample::dll(&[]);
+        let files: &[(&str, &[u8])] = &[("One.asi", &one), ("scripts/one/one.luau", b"v1")];
+        bench.put(7, "1.0", files, false).unwrap();
+        assert!(shared.join("mods/One.asi").is_file());
+        assert!(shared.join("scripts/one/one.luau").is_file());
+        set_enabled(&bench.places, &key(7), false).unwrap();
+        assert!(!shared.join("scripts/one/one.luau").exists());
+        set_enabled(&bench.places, &key(7), true).unwrap();
+        assert!(shared.join("scripts/one/one.luau").is_file());
+        uninstall(&bench.places, &key(7)).unwrap();
+        assert!(!shared.join("mods/One.asi").exists());
+        for name in ["mods", "plugins", "scripts"] {
+            let meta = bench.places.root.join(name).symlink_metadata().unwrap();
+            assert!(meta.file_type().is_symlink(), "{name}");
+        }
     }
 
     #[test]
