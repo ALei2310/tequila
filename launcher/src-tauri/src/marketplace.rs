@@ -822,8 +822,7 @@ pub async fn marketplace_open_folder(state: State<'_, Launcher>, config: Config,
     let places = state.market_places(&config);
     off_thread(move || {
         let file = installer::first_file(&places?, &key)?;
-        // (Explorer takes the comma and the path as one argument, and selects the file.)
-        open_in_explorer(format!("/select,{}", file.display()))
+        process::show_in_folder(&file)
     })
     .await
 }

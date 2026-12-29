@@ -168,15 +168,7 @@ fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
             let template = "[\n  {\n    \"name\": \"Example District\",\n    \"parent\": \"Vice City\",\n    \"rect\": [-500.0, -500.0, 500.0, 500.0]\n  }\n]\n";
             fs::write(&path, template).context("Creating discord-regions.json")?;
         }
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(format!("/select,{}", path.display()))
-            .spawn()
-            .context("Opening discord-regions.json")?;
-        Ok(())
+        process::show_in_folder(&path).context("Opening discord-regions.json")
     })())
 }
 

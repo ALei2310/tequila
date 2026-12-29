@@ -149,6 +149,26 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// Shows a file in Explorer, selected in its folder.
+pub fn show_in_folder(path: &Path) -> Result<()> {
+    let explorer = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .context("The Windows folder could not be located")?
+        .join("explorer.exe");
+    let mut command = command(explorer);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants the quotes around the path alone; around the whole argument it
+        // opens Documents instead.
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+    }
+    #[cfg(not(windows))]
+    command.arg(path);
+    command.spawn().context("Opening Windows Explorer")?;
+    Ok(())
+}
+
 fn ps_single_quote(text: &str) -> String {
     // PowerShell also ends a '...' string at the typographic quotes, which are
     // legal in Windows folder names. Doubling any of them keeps it literal.

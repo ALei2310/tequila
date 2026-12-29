@@ -492,18 +492,7 @@ pub fn copy(base: &Path, name: &str) -> Result<()> {
 /// Shows the report in its folder, ready to be dragged into a chat.
 pub fn show(base: &Path, name: &str) -> Result<()> {
     let path = path_of(base, name)?;
-    let explorer = std::env::var_os("WINDIR").map(PathBuf::from).context("The Windows folder could not be located")?.join("explorer.exe");
-    let mut command = process::command(explorer);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // (Explorer wants the quotes around the path alone.)
-        command.raw_arg(format!("/select,\"{}\"", path.display()));
-    }
-    #[cfg(not(windows))]
-    command.arg(path);
-    command.spawn().context("Opening the folder of the report")?;
-    Ok(())
+    process::show_in_folder(&path).context("Opening the folder of the report")
 }
 
 #[cfg(test)]
