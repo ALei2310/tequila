@@ -2,9 +2,9 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.7.2** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.8.2** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
-> **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
+> **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support**: it does not work on every card yet.
 
 > **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Tequila builds on earlier open-source projects: where the code comes from and who made what is in [ATTRIBUTION.md](ATTRIBUTION.md).  
 > **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
@@ -15,6 +15,29 @@
 - **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
 ---
+
+## What's New in v0.8.2
+
+- **Mod Manager V2 & one-click VISE 1.2.0:** package-based installs, updates, undo/rollback, collections, paginated mod sources, Liquid Glass UI alignment, and an off-by-default SHA-256-verified VISE 1.2.0 switch under **Mods → Installed**.
+- **Debug tab & launcher upgrades:** searchable list of ~1,689 `LARP_*`/`TEQUILA_*` variables, Ray Tracing toggle, Total FPS Cap, configurable performance overlay hotkey, Clear Shader Cache, VIrage v1.0.0 headless benchmark runtime, and complete Simplified Chinese and Vietnamese translations.
+- **XeSS / XeMFG & DLSS 5 Force On:** opt-in XeSS frame generation (XeMFG and DLSS INT8), `Off / On / Force on` for DLSS 5 neural rendering, and improved 3x/4x frame generation pacing on RTX 20 and 30 cards.
+- **Visual & GPU fixes:** RTX 50 dark sky/cloud/fog blocks fixed, AMD RDNA 2 daytime and nighttime shadow fixes, Path Tracing accuracy and stability updates, Full-detail reflections, water Ray Reconstruction guides, 16× anisotropic filtering, milder night lens-flare floor, smoother 10 m tree LOD crossfade, and car-bumper shadow trail fix.
+- **Faster Startup, CPU & VRAM stability:** Faster Startup in Native (by Zlizz3R, MIT), hybrid Intel E-core fixes, stale driver-cache self-healing, preserved `D3DSCache` when truncated, severe-fragmentation file-texture heap compaction, opt-in idle 4K interface target release, and broad GPU/RT/PT/CPU/streaming optimizations.
+- **New controller prompts & haptics:** redrawn PlayStation and keyboard/mouse button prompts (Kole & AeroWeak), opt-in DualSense USB haptics/touchpad map/background pads, and Xbox impulse trigger controls.
+
+## What's New in v0.8
+
+- **Smoother native version:** more is compiled before play, textures arrive sooner, and frame times are steadier.
+- **Marketplace:** add your own mod sources, then browse, install and update mods in the launcher. It comes without any source.
+- **Search settings** over all tabs with Ctrl+K, and a **Sound** page for the native version.
+- **Sharp Sun & Night Shadows** by Peacerabbit, off by default.
+- **RenoDX HDR** next to HDR10, a **Yellow filter** for the game's warm tint, and four levels for DLSS 5 neural rendering.
+- **Steadier indirect light** and **ray-traced reflections that reach farther** in the native version.
+- **Ray Reconstruction: Off, On or Force on,** in the launcher and in the game.
+- **More mods in the native version,** such as Homestead, TrueKeys and GameInput mods.
+- **Report a problem:** one click makes an anonymized .zip for a bug report. Nothing is sent on its own.
+- **A start that fails says why,** and a new folder plays without a visit to Runtimes.
+- **Coming from v0.7?** Your prepared shaders are used again.
 
 ## What's New in v0.7
 
@@ -112,7 +135,7 @@ The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTR
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.7.2"
+$env:TEQUILA_BUILD_ID = "0.8.0"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```

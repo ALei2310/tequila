@@ -1,8 +1,15 @@
+export type PathTracing = 'off' | 'lite' | 'full'
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced' | 'debug'
+/** An output of Windows': its name for it, and the one people see. */
+export interface AudioOutput {
+  id: string
+  name: string
+}
+
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -24,17 +31,24 @@ export interface LaunchOptions {
   console: string
   resolution: string
   skipIntro: boolean
+  fastStartup: boolean
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
   texturePolicy: string | null
   quadPrewarm: boolean
   rainBarriers: string | null
+  amdFoliageFix: boolean
+  rdna2ShadowFix: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
+  rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
+  /** What the DLSS INT8 package generates frames with: `dlss` or `xess`. */
+  dlssInt8FgEngine: string
   rt: string
+  rrForce: boolean
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string
@@ -51,13 +65,18 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  steadyLight: boolean
+  /** The Debug tab's text, one variable to a line. */
+  debugVars: string
+  rtFarObjects: boolean
+  sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
   xboxLed: string
+  xboxTriggers: boolean
   dsHaptics: boolean
-  dsSpeaker: boolean
-  dsPoliceRadio: boolean
+  dsSpeaker: 'off' | 'police' | 'all'
   dsPs5Feel: string
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null
@@ -65,8 +84,14 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
+  xemfgStandalone: boolean
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
+  /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
+  frameCap: string
+  /** Updates may also be the pre-release builds of Ememas07/tequila. On by default. */
+  allowDevUpdates: boolean
 }
 
 export interface Theme {
@@ -167,6 +192,7 @@ export interface Hardware {
   ramBytes: number | null
   logicalCores: number
   os: string
+  developerModeTip: boolean
   cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
   cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
   cpuProfiles: CpuProfile[]
@@ -217,6 +243,8 @@ export interface Package {
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
+  /** Files only an option of the package needs that are not there. */
+  extras: string[]
 }
 
 export interface RuntimeProgress {
@@ -280,6 +308,15 @@ export interface NativeState {
   freeBytes: number | null
 }
 
+/** What "Clear Shader Cache" deleted. */
+export interface ClearedShaders {
+  removedFiles: number
+  freedBytes: number
+  locations: string[]
+  /** Files another program holds, which stay. */
+  failedFiles: number
+}
+
 /** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */
 export interface MfgStatus {
   found: boolean
@@ -307,14 +344,14 @@ export interface SaveSource {
   newest: number
 }
 
-export interface VodkaImportOptions {
+export interface VkImportOptions {
   saves: boolean
   settings: boolean
   bindings: boolean
   launcherOptions: boolean
 }
 
-export interface VodkaProfilePreview {
+export interface VkProfilePreview {
   found: boolean
   autoDetected: boolean
   sourceDir: string
@@ -332,7 +369,7 @@ export interface VodkaProfilePreview {
   detectedOptionsSummary: string
 }
 
-export interface VodkaImportReport {
+export interface VkImportReport {
   filesCopied: number
   backupPath: string
   importedSections: string[]
@@ -379,4 +416,17 @@ export interface TequilaImportReport {
   backupPath: string
   importedSections: string[]
   config: Config
+}
+
+export interface ReportEntry {
+  name: string
+  size: number
+}
+
+export interface ProblemReport {
+  name: string
+  size: number
+  files: ReportEntry[]
+  sessions: (number | null)[]
+  summary: string
 }

@@ -17,12 +17,14 @@ pub struct Hardware {
     pub ram_bytes: Option<u64>,
     pub logical_cores: usize,
     pub os: String,
+    /// Whether to suggest Windows' Developer Mode (`devmode.rs`).
+    pub developer_mode_tip: bool,
     pub cpu: CpuInfo,
     pub cpu_auto: AutoChoice,
     pub cpu_profiles: Vec<Profile>,
 }
 
-// Adapted from VODKA 94ca6b8 (GPL-3.0-or-later). Match larp-ultrawide's
+// Adapted from VK 94ca6b8 (GPL-3.0-or-later). Match larp-ultrawide's
 // physical primary screen size even when Windows display scaling is active.
 #[cfg(windows)]
 fn primary_display() -> Option<(u32, u32)> {
@@ -84,6 +86,7 @@ fn finish(
         ram_bytes: (ram > 0).then_some(ram),
         logical_cores: cpu.logical_cores,
         os,
+        developer_mode_tip: false,
         cpu_auto: cpu_profile::auto_choice(&cpu),
         cpu_profiles: cpu_profile::profiles(&cpu),
         cpu,

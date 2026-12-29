@@ -23,22 +23,44 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 //!
-//! With a mod loaded, our changes to how the engine's threads wait and wake are left out ([`JOB_HOOKS`]): most `.asi` mods clash with them, as Tequila's
-//! testers found (0.4.3). `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them, and so does a switch of theirs that the player sets for that one;
+//! Homestead goes first, and the others wait until it has found the game ([`homestead`]; `TEQUILA_HOMESTEAD_START=0` turns that off).
+//!
+//! FasterMP's standalone pair (`sixm_host.dll` and `sixm.dll` in one folder, which `tequila.exe` names in `TEQUILA_FMP_PAIR`) goes before all of these,
+//! also before Homestead ([`start_fmp`]). For the host of build 198 the client is started through an adapter of ours, once the world is drawn;
+//! `TEQUILA_FMP_ADAPTER=0` leaves that out. Without the pair nothing here changes.
+//!
+//! With a mod that has to do with the same code ([`job_code`]), or that nobody can tell it of, our changes to how the engine's threads wait and wake are
+//! left out ([`JOB_HOOKS`]). (In Tequila every mod does that, since 0.4.3: there they load after our changes, here before.)
+//! `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them in any case, `0` leaves them out with any mod; a switch of theirs that the player sets holds for that one.
 //! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
 //!
 //! The game's program is there already when a mod loads. If one changes a place in it that we change too, ours finds other bytes there and the game does
-//! not start: then [`blamed`] names the mods.
+//! not start: then [`blamed`] names the proxies and the mods.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod homestead;
 mod host_name;
+pub(crate) mod profiles;
+pub(crate) mod vicehook;
+pub(crate) mod late_plugins;
+mod job_code;
+pub(crate) mod truekeys;
+pub(crate) mod truekeys_mod;
 
-/// Those that were loaded, by their files' names, and those left to a plugin host.
-static LOADED: OnceLock<Vec<String>> = OnceLock::new();
+/// What was loaded, by the files' names.
+#[derive(Default)]
+struct Loaded {
+    /// Of [`ROOT_PROXIES`].
+    proxies: Vec<String>,
+    /// From the mods folders, with those left to a plugin host.
+    mods: Vec<String>,
+}
+
+static LOADED: OnceLock<Loaded> = OnceLock::new();
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -151,9 +173,50 @@ fn add_dll_dir(dir: &Path) {
 #[cfg(not(windows))]
 fn add_dll_dir(_dir: &Path) {}
 
+/// Use the original title's imports. The Windows-facing table omits GameInput.
+fn gameinput_rva(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
+    let slot = imports.iter()
+        .filter(|module| module.dll.eq_ignore_ascii_case("gameinput.dll"))
+        .flat_map(|module| &module.entries)
+        .find(|entry| entry.symbol == larp_pe::ImportSymbol::Ordinal(1))?
+        .iat_slot_rva;
+    (slot != 0 && slot.is_multiple_of(8) && slot.checked_add(8)? <= size).then_some(slot)
+}
+
+/// A mod can chain GameInputCreate in its DLL initializer, before system::install.
+/// Resolve and bind it once, without touching the IAT when no library is loaded.
+#[cfg(windows)]
+fn prepare_gameinput() {
+    let Some(own) = crate::system::program::own() else { return };
+    if blake3::Hash::from_bytes(own.hash).to_hex().as_str() != crate::title::BUILD {
+        tracing::warn!("mods: skipping GameInput binding for an unknown title build");
+        return;
+    }
+    let info = &own.info;
+    let Some(rva) = gameinput_rva(&info.imports, info.size_of_image) else {
+        tracing::warn!("mods: no valid GameInput.dll ordinal 1 import in the title");
+        return;
+    };
+    let base = process_base();
+    if base == 0 || !info.sections.iter().any(|section| {
+        section.characteristics & 0x4000_0000 != 0 && rva >= section.rva
+            && section.rva.checked_add(section.virtual_size).is_some_and(|end| rva + 8 <= end)
+    }) {
+        tracing::warn!("mods: GameInput import outside a readable title section");
+        return;
+    }
+    // SAFETY: the verified program's aligned import lies in its mapped data,
+    // before the first library is loaded and before the title starts.
+    if let Err(error) = unsafe { tequila_input::bind_gameinput((base + rva as usize) as *mut usize) } {
+        tracing::warn!(%error, "mods: could not bind GameInput before loading mods");
+    }
+}
+
 #[cfg(windows)]
 fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
+    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
+    GAMEINPUT.call_once(prepare_gameinput);
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
@@ -236,6 +299,7 @@ fn patch_pe_header_bytes(head: &mut [u8], original_size_of_image: u32, original_
 /// (leaving `AddressOfEntryPoint` untouched) so `.pcdata` stays inside the
 /// advertised image bounds after mod loaders finish scanning.
 /// Ported from Ememas07/tequila PR #66 (`411b8f3`, GPL-3.0-or-later).
+#[cfg(test)]
 fn patch_pe_size_of_image_bytes(head: &mut [u8], size_of_image: u32) -> Result<(), String> {
     let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
     let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
@@ -275,25 +339,79 @@ fn patch_pe_header_compat(_base: usize, _original_size_of_image: u32, _original_
 
 #[cfg(windows)]
 fn patch_pe_size_of_image(base: usize, size_of_image: u32) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if base == 0 {
+        return Err("null module base".into());
+    }
+    // Validate offsets via immutable reads before changing page protection.
+    // SAFETY: first page of the mapped main module image.
+    let size_off = unsafe {
+        let head = std::slice::from_raw_parts(base as *const u8, 0x1000);
+        let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
+        let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
+        if sig != b"PE\0\0" {
+            return Err("missing PE signature".into());
+        }
+        let off = e_lfanew + 0x50;
+        if off + 4 > head.len() || (base + off) % align_of::<AtomicU32>() != 0 {
+            return Err("OptionalHeader SizeOfImage out of bounds or unaligned".into());
+        }
+        off
+    };
     let mut old = 0u32;
-    // SAFETY: first page of the mapped main module image; restored immediately after editing one u32 field.
+    // SAFETY: first page of the mapped main module image; atomic u32 store avoids `&mut [u8]` aliasing UB.
     unsafe {
         if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
             return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
         }
-        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
-        let res = patch_pe_size_of_image_bytes(head, size_of_image);
+        AtomicU32::from_ptr((base + size_off) as *mut u32).store(size_of_image, Ordering::Release);
         if VirtualProtect(base as *const _, 0x1000, old, &mut old) == 0 {
             tracing::warn!(error = %std::io::Error::last_os_error(), "mods: could not restore PE header protection");
         }
-        res
+        Ok(())
     }
 }
 
 #[cfg(not(windows))]
 fn patch_pe_size_of_image(_base: usize, _size_of_image: u32) -> Result<(), String> {
     Ok(())
+}
+
+/// Classic clients can inspect the title for the first time on their first
+/// gameplay tick, after the startup compatibility window has already closed.
+/// Keep the existing size guard only while a frame client is registered.
+pub(crate) fn frame_client_changed(attached: bool) {
+    static GUARD: std::sync::Mutex<Option<PeSizeRestore>> = std::sync::Mutex::new(None);
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if !attached {
+        *guard = None;
+        return;
+    }
+    if guard.is_some() || !compat_enabled() || larp_modman::env_off()
+        || !should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), false)
+    {
+        return;
+    }
+    let base = process_base();
+    if base == 0 {
+        return;
+    }
+    // start::set_up checked the build. Only use the original size kept by
+    // this program's generator. The actual Windows mapping never changes.
+    let Some(own) = crate::system::program::own() else { return };
+    let original = own.info.size_of_image;
+    let Some(mapped_size) = mapped_image_size(base).map(|size| size as u32) else { return };
+    if original == 0 || mapped_size <= original {
+        return;
+    }
+    match patch_pe_size_of_image(base, original) {
+        Ok(()) => {
+            *guard = Some(PeSizeRestore { base, mapped_size });
+            tracing::info!(original, mapped_size, "mods: original title size available to frame clients");
+        }
+        Err(why) => tracing::warn!("mods: frame client title size unavailable: {why}"),
+    }
 }
 
 struct PeSizeRestore {
@@ -411,13 +529,21 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn is_external_input_mod_name(name: &str) -> bool {
+    tequila_input::EXTERNAL_INPUT_MODS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// Loads the mods of `folders` (each one's load order and its `.dll` and
 /// `.asi` files, the folders in search order) with `load`, within a folder in
 /// load order and then by file name, a file name already seen in an earlier folder skipped, and tells `event` what
 /// happened to each. In a folder with a plugin host, the `.asi` files wait
 /// for the host's result: left to the host once it has loaded, else loaded
 /// after it, as without a host.
-fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehook::Pending, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
@@ -434,17 +560,15 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, mut load: impl FnMut(
     };
     for (order, mut files) in folders {
         larp_modman::apply_order(&order, &mut files);
-        let host = files
-            .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
-            .cloned();
+        // Claim names in search order before planning either loading phase.
+        files.retain(|p| lower(p).is_some_and(|n| seen.insert(n)));
+        let host = files.iter().find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()))).cloned();
+        if host.is_none() {
+            pending.plan_folder(&mut files);
+        }
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
-            let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
-                continue;
-            }
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
@@ -467,20 +591,54 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, mut load: impl FnMut(
 /// Loads the mods of the mods folders `dirs` ([`load_folders`]), then reports
 /// the disabled ones and the counts. An `all-off.txt` in any of the folders
 /// turns all of them off. Folders that are missing or empty report nothing.
-fn load_from(dirs: &[PathBuf], load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+/// `homestead_first`: it is before all others of the first folder, whatever that one's load order says.
+fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first: bool, early_pair: Option<usize>, load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
         return;
     }
-    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_else(|why| {
-        if dir.is_dir() {
-            tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+    let skip_truekeys = larp_modman::truekeys::asked() == Some(false);
+    let files_in = |dir: &Path| {
+        let mut files = larp_modman::mod_files(dir).unwrap_or_else(|why| {
+            if dir.is_dir() {
+                tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+            }
+            Vec::new()
+        });
+        if skip_truekeys {
+            files.retain(|path| {
+                let is_tk = path.file_name().is_some_and(|n| truekeys::is_its_name(&n.to_string_lossy()));
+                if is_tk {
+                    tracing::info!(path = %path.display(), "TrueKeys: skipped in mods folder (LARP_TRUEKEYS=0)");
+                }
+                !is_tk
+            });
         }
-        Vec::new()
-    });
-    let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
-    let (mut loaded, mut failed, mut left, mut disabled) = (0, 0, 0, 0);
-    load_folders(folders, load, |e| {
+        files
+    };
+    let mut folders: Vec<_> = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+    if let Some((order, _)) = folders.first_mut().filter(|_| homestead_first) {
+        homestead::first(order);
+    }
+    for (dir,(order,files)) in dirs.iter().zip(&mut folders) {
+        let (mut profiles,_) = larp_modman::compat::profiles(dir);
+        let auto=larp_modman::catalog::detect(dir,&profiles);
+        profiles.extend(auto.into_iter().filter(|m| !m.off && !m.script && m.reason.is_none() && !m.profile.requires.is_empty()).map(|m|m.profile));
+        if !profiles.is_empty() {
+            larp_modman::apply_order(order,files);
+            if let Err(why)=larp_modman::compat::order(files,&profiles){tracing::warn!("mods: {why}")}
+            *order=files.iter().filter_map(|p|p.file_name()?.to_str().map(str::to_owned)).collect();
+        }
+    }
+    if early_pair.is_some() {
+        for (_, files) in &mut folders {
+            files.retain(|p| !fmp_library(p));
+        }
+    }
+    for (_,files) in &mut folders { files.retain(|p| !truekeys_mod::defer(p)); }
+    let (mut loaded, mut failed) = early_pair.map_or((0, 0), |n| (n, FMP_FILES.len() - n));
+    let (mut left, mut disabled) = (0, 0);
+    load_folders(folders, pending, load, |e| {
         match e {
             ModEvent::Loaded(_) => loaded += 1,
             ModEvent::Failed(..) => failed += 1,
@@ -576,23 +734,246 @@ fn load_root_proxies(program: &Path, compat: bool, compat_path: bool) -> (Vec<St
     (loaded, xinput_loaded)
 }
 
+const FMP_FILES: [&str; 2] = ["sixm_host.dll", "sixm.dll"];
+
+fn fmp_library(path: &Path) -> bool {
+    path.file_name().is_some_and(|s| FMP_FILES.iter().any(|name| s.eq_ignore_ascii_case(name)))
+}
+
+// Select one complete pair using the same folder priority as the normal loader.
+fn fmp_pair_dir(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let first = |file: &str| dirs.iter().find(|dir| dir.join(file).is_file());
+    let host = first("sixm_host.dll")?;
+    (first("sixm.dll")? == host).then(|| host.clone())
+}
+
+fn fmp_files(dir: &Path) -> Vec<PathBuf> {
+    FMP_FILES.map(|name| dir.join(name)).to_vec()
+}
+
+struct HostTrace {
+    path: PathBuf,
+    start: u64,
+    prefix: Vec<u8>,
+}
+
+impl HostTrace {
+    fn before(path: PathBuf) -> Self {
+        use std::io::Read;
+        let mut prefix = Vec::new();
+        let start = std::fs::File::open(&path).ok().map_or(0, |file| {
+            let len = file.metadata().map_or(0, |m| m.len());
+            let _ = file.take(len.min(48)).read_to_end(&mut prefix);
+            len
+        });
+        Self { path, start, prefix }
+    }
+
+    fn poll(&mut self) -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.path)?;
+        if self.start != 0 {
+            // Some host builds replace the last run's log, others append to it.
+            let mut prefix = [0u8; 48];
+            if file.metadata()?.len() < self.start ||
+                (!self.prefix.is_empty() && (file.read_exact(&mut prefix[..self.prefix.len()]).is_err()
+                || prefix[..self.prefix.len()] != self.prefix[..])) {
+                self.start = 0;
+            }
+        }
+        file.seek(SeekFrom::Start(self.start))?;
+        let mut bytes = Vec::new();
+        file.take(256 * 1024).read_to_end(&mut bytes)?;
+        if bytes.is_empty() { return Ok(false); }
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(["host: installed", "host: not installed", "host: existing mod API", "mods: first tick"]
+            .iter().any(|needle| text.contains(needle)))
+    }
+}
+
+// FasterMP's DLL starts a worker. Give it time to find the original dimensions
+// while they are still visible. Only new output of this launch counts.
+fn wait_for_fmp(log: &mut HostTrace, budget: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if log.poll().unwrap_or(false) { return true; }
+        let left = budget.saturating_sub(start.elapsed());
+        if left.is_zero() { return false; }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(25)));
+    }
+}
+
+fn classic_window(base: usize, original_size_of_image: u32, original_entry_rva: u32) -> Option<PeSizeRestore> {
+    let mut restore = None;
+    let mapped_size = mapped_image_size(base).and_then(|s| u32::try_from(s).ok());
+    match patch_pe_header_compat(base, original_size_of_image, original_entry_rva) {
+        Ok(()) => {
+            if let Some(mapped_size) = mapped_size.filter(|&s| s > original_size_of_image) {
+                restore = Some(PeSizeRestore { base, mapped_size });
+            }
+            tracing::info!(
+                size_of_image = format_args!("{original_size_of_image:#x}"),
+                entry_rva = format_args!("{original_entry_rva:#x}"),
+                "mods: classic PE header compat active (SizeOfImage & AddressOfEntryPoint restored for mod scanners; LARP_MOD_PE_COMPAT=0 disables)"
+            );
+        }
+        Err(why) => tracing::warn!(error = %why, "mods: classic PE header compat skipped"),
+    }
+    restore
+}
+
+// The standalone host needs the original title dimensions until its own worker
+// has identified the game. Tequila's regular proxy / plugin loading follows it.
+fn load_fmp_pair(dir: &Path, mut load: impl FnMut(&Path) -> Result<(), u32>) -> Vec<String> {
+    let mut loaded = Vec::new();
+    for file in fmp_files(dir) {
+        match load(&file) {
+            Ok(()) => {
+                loaded.push(file.file_name().unwrap().to_string_lossy().into_owned());
+                report(ModEvent::Loaded(file));
+            }
+            Err(code) => report(ModEvent::Failed(file, code)),
+        }
+    }
+    loaded
+}
+
+// Use the host's supported SIXM_CLIENT_DLL setting for its v4 client entry.
+// The real mods directory stays untouched. This is a separate Tequila-owned
+// runtime component, like the other components built under forward/.
+#[cfg(windows)]
+fn stage_fmp_adapter(runtime: &Path) -> std::io::Result<PathBuf> {
+    use std::fs;
+    use std::io::{Error, ErrorKind, Write};
+    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tequila_fmp.dll"));
+    let folder = runtime.join("tequila-fmp-v7").join(blake3::hash(BYTES).to_hex().as_str());
+    fs::create_dir_all(&folder)?;
+    let path = folder.join("sixm.dll");
+    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut f) => f.write_all(BYTES)?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != BYTES
+        || folder.join("sixm-mods").exists()
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "unexpected Tequila adapter contents"));
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn prepare_fmp_adapter(dir: &Path) -> std::io::Result<()> {
+    // (A restart from the menu hands on what the run before set here. Whatever stops the adapter below, the host gets its own client.)
+    // SAFETY: Windows process only, before loading either library.
+    unsafe {
+        std::env::remove_var("TEQUILA_FMP_V7_WORLD");
+        std::env::set_var("SIXM_CLIENT_DLL", dir.join("sixm.dll"));
+    }
+    // The host scans sixm-mods relative to its client. Leave non-standard
+    // setups and other ABI versions on the normal loader.
+    if dir.join("sixm-mods").exists() || dir.join("larp_freemode.dll").is_file()
+        || std::env::var("TEQUILA_FMP_ADAPTER").as_deref() == Ok("0")
+    {
+        tracing::info!("FasterMP V7: using the original mod layout without the adapter");
+        return Ok(());
+    }
+    let stock = std::fs::read(dir.join("sixm_host.dll"))?;
+    if blake3::hash(&stock).to_hex().as_str() != "35ab68a47e3a97802b072de17e6952c196e5891840bac20acdc86d61c40b0a7b" {
+        tracing::warn!("FasterMP V7: different host, using its own scheduling");
+        return Ok(());
+    }
+    let client=std::fs::read(dir.join("sixm.dll"))?;
+    if blake3::hash(&client).to_hex().as_str()!="96bd627669a6280e3e0efd6cd78f9a62af778d8eb73454d6b64c9c11589501be" {
+        tracing::warn!("FasterMP V7: unknown client, keeping the stock scheduler");
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let root = exe.parent().ok_or_else(|| std::io::Error::other("missing runtime directory"))?;
+    let adapter = stage_fmp_adapter(root)?;
+    // SAFETY: Windows process only, before loading either library.
+    unsafe {
+        std::env::set_var("TEQUILA_FMP_V7_WORLD", "loading");
+        std::env::set_var("SIXM_CLIENT_DLL", &adapter);
+    }
+    tracing::info!("FasterMP V7: Tequila client adapter selected for stock SixM host");
+    Ok(())
+}
+
+
+fn start_fmp(dir: &Path, compat: bool, base: usize, size: u32, entry: u32) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if let Err(e) = prepare_fmp_adapter(dir) {
+            tracing::warn!(error = %e, "FasterMP V7: adapter unavailable, using normal host");
+        }
+        let ready = crate::system::program::mod_tls_ready();
+        tracing::info!(ready, "FasterMP: Native TLS slot zero");
+    }
+    let path = std::env::var_os("SIXM_HOST_LOG").map(PathBuf::from).unwrap_or_else(|| dir.join("sixm-host.log"));
+    let mut log = HostTrace::before(path);
+    let window = if base != 0 && compat && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), false) {
+        classic_window(base, size, entry)
+    } else { None };
+    let loaded = load_fmp_pair(dir, |p| load_library_ex(p, compat));
+    if fastermp_pair(&loaded) {
+        let start = std::time::Instant::now();
+        let result_seen = wait_for_fmp(&mut log, std::time::Duration::from_secs(12));
+        tracing::info!(result_seen, elapsed_ms = start.elapsed().as_millis() as u64,
+            "FasterMP: initial host wait complete, loading remaining mods");
+    }
+    drop(window);
+    loaded
+}
+
+pub(crate) fn kerosene_menu() -> bool {
+    profiles::default_kerosene_key() && (LOADED.get().is_some_and(|mods| has_kerosene(&mods.mods)) || module_loaded("Kerosene.asi"))
+}
+
+pub(crate) fn module_loaded(name: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL terminated basename, no handle ownership.
+    !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+}
+
+fn has_kerosene(mods: &[String]) -> bool {
+    mods.iter().any(|n| n.eq_ignore_ascii_case("Kerosene.asi"))
+}
+
+fn fastermp_pair(loaded: &[String]) -> bool {
+    FMP_FILES.iter().all(|wanted| {
+        loaded.iter().any(|name| name.eq_ignore_ascii_case(wanted))
+    })
+}
+
+#[test]
+fn fastermp_requires_both_libraries() {
+    assert!(!fastermp_pair(&[]));
+    assert!(!fastermp_pair(&["sixm.dll".into()]));
+    assert!(!fastermp_pair(&["sixm_host.dll".into(), "other.dll".into()]));
+    assert!(fastermp_pair(&["SixM.dll".into(), "SIXM_HOST.DLL".into()]));
+}
+
 /// Loads classic root proxies beside `tequila.exe`, hands off to VISE if present (or enables
 /// classic PE header compat otherwise), and loads the `.dll` and `.asi` mods ([`dirs_of`],
 /// [`load_folders`]) unless `LARP_NO_MODS=1`.
-pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
+pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) -> vicehook::Pending {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
     let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
     let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
     let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
     if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
-        return;
+        return Default::default();
     }
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         report(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
-        return;
+        return Default::default();
     }
-    let _name = host_name::apply();
+    let pair_dir = folder("TEQUILA_FMP_PAIR").filter(|p| {
+        fmp_pair_dir(&dirs).is_some_and(|d| std::path::absolute(d).ok().as_ref() == Some(p))
+    });
     let compat = compat_enabled();
     let compat_path = compat && compat_path_enabled() && host_name::configured().is_none();
     if compat {
@@ -600,39 +981,52 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
             add_dll_dir(dir);
         }
     }
-    let (mut loaded, vise_proxy_loaded) = match program.as_deref() {
+    let base = process_base();
+    let job_code = job_code::Before::read(base);
+    // (Before `LARP_HOST_NAME`: the host is told the game's path in `LARP_GAME_EXE`.)
+    let initial = pair_dir.as_deref().map_or_else(Vec::new, |dir| {
+        start_fmp(dir, compat, base, original_size_of_image, original_entry_rva)
+    });
+    let early_pair = pair_dir.as_ref().map(|_| initial.len());
+    let _name = host_name::apply();
+    let mut homestead = homestead::layout(program.as_deref(), &dirs).filter(|_| compat);
+    if homestead.is_some() && std::env::var("TEQUILA_HOMESTEAD_START").is_ok_and(|v| asks_off(&v)) {
+        tracing::info!("mods: Homestead is loaded in its turn, and nobody waits for it (TEQUILA_HOMESTEAD_START=0)");
+        homestead = None;
+    }
+    if let Some(layout) = homestead {
+        tracing::info!(
+            ?layout,
+            "mods: Homestead goes first, whatever load-order.txt says (the file stays as it is), and the other mods wait until it has found the game, 3 s at \
+             most; TEQUILA_HOMESTEAD_START=0 turns this off"
+        );
+    }
+    let bridge = homestead == Some(homestead::Layout::Bridge);
+    let compat_path = compat_path && !bridge;
+    let (proxies, vise_proxy_loaded) = match program.as_deref() {
         Some(prog) => load_root_proxies(prog, compat, compat_path),
         None => (Vec::new(), false),
     };
+    let mut paths: Vec<PathBuf> = pair_dir.iter().flat_map(|dir| initial.iter().map(|name| dir.join(name))).collect();
+    let mut loaded = Loaded { proxies, mods: initial };
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
 
-    let has_mod_files = compat && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| !f.is_empty()));
-    let base = process_base();
-    let vise_present = if compat && base != 0 {
+    let has_mod_files = compat && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| f.iter().any(|p| early_pair.is_none() || !fmp_library(p))));
+    let vise_present = if bridge {
+        // (The loader in the mods folder starts it. Ours would be a second host.)
+        true
+    } else if compat && base != 0 {
         vise_handoff(base, root_dir.as_deref(), vise_proxy_loaded)
     } else {
         vise_proxy_loaded
     };
-    let mut _pe_size_guard = None;
-    if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), vise_present) {
-        let mapped_size = mapped_image_size(base).and_then(|s| u32::try_from(s).ok());
-        match patch_pe_header_compat(base, original_size_of_image, original_entry_rva) {
-            Ok(()) => {
-                if let Some(mapped_size) = mapped_size.filter(|&s| s > original_size_of_image) {
-                    _pe_size_guard = Some(PeSizeRestore { base, mapped_size });
-                }
-                tracing::info!(
-                    size_of_image = format_args!("{original_size_of_image:#x}"),
-                    entry_rva = format_args!("{original_entry_rva:#x}"),
-                    "mods: classic PE header compat active (SizeOfImage & AddressOfEntryPoint restored for mod scanners; LARP_MOD_PE_COMPAT=0 disables)"
-                );
-            }
-            Err(why) => tracing::warn!(error = %why, "mods: classic PE header compat skipped"),
-        }
-    }
+    let mut _pe_size_guard = if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref().or(bridge.then_some("1")), vise_present) {
+        classic_window(base, original_size_of_image, original_entry_rva)
+    } else { None };
 
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
+    let mut start = homestead.map(|_| homestead::Start::before(&dirs[0]));
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
             (Some(prog), Some(parent)) => !parent.starts_with(prog),
@@ -643,11 +1037,35 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         } else {
             None
         };
-        load_library_ex(path, compat)
+        let result = load_library_ex(path, compat);
+        if homestead::is(path)
+            && let Some(start) = start.take()
+        {
+            // (As it was before: what it does on its own thread it does without this.)
+            drop(_path_guard);
+            if result.is_ok() {
+                start.wait();
+            }
+            if bridge {
+                // (The header is for Homestead only: VISE and what builds on it want the program as it is mapped.)
+                drop(_pe_size_guard.take());
+            }
+        }
+        result
     };
-    load_from(&dirs, load_one, |event| {
+    let mut pending = vicehook::Pending::new(
+        compat && (vise_present || module_loaded("vise_core.dll")), program.as_deref(), root_dir.as_deref(), compat_path,
+    );
+    load_from(&mut pending, &dirs, homestead.is_some(), early_pair, load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
-            loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            if let Some(name) = path.file_name() {
+                let name = name.to_string_lossy();
+                if is_external_input_mod_name(&name) && !truekeys::is_its_name(&name) {
+                    tequila_input::note_external_input_mod(&name);
+                }
+                loaded.mods.push(name.into_owned());
+                paths.push(path.clone());
+            }
         }
         if let ModEvent::Loaded(path) = &event
             && path.file_name().is_some_and(|name| tequila_input::DUALSENSE_MOD.iter().any(|known| name.eq_ignore_ascii_case(known)))
@@ -657,26 +1075,56 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         report(event);
     });
     drop(_pe_size_guard);
-    if !loaded.is_empty() {
+    let later: Vec<PathBuf> = pending.deferred().map(Path::to_owned).collect();
+    // (TrueKeys 0.6.3 loads later too, but it is one known file, which can be looked through now.)
+    paths.extend(truekeys_mod::deferred().map(Path::to_owned));
+    // (Those beside this program Windows has loaded: see `load_root_proxies`.)
+    let beside = |name: &&&str| program.as_deref().is_some_and(|dir| dir.join(name).is_file()) && module_loaded(name);
+    let may_load_others: Vec<String> = loaded.proxies.iter().cloned().chain(ROOT_PROXIES.iter().filter(beside).map(|name| (*name).to_owned())).collect();
+    let waiting = later.iter().map(PathBuf::as_path).chain(truekeys_mod::deferred()).map(file_name);
+    let all: Vec<String> = loaded.proxies.iter().chain(&loaded.mods).cloned().chain(waiting).collect();
+    if !all.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
-        for name in quiet_job_hooks(said, said("LARP_MODS_KEEP_JOB_HOOKS").as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref()) {
+        let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
+        let vise = vise_present || module_loaded("vise_core.dll");
+        let clashes = job_clashes(&may_load_others, vise, job_code.as_ref(), &paths, &later);
+        let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), !clashes.is_empty());
+        if !off.is_empty() {
+            tracing::info!(mods = ?all, disabled = ?off, why = ?clashes,
+                "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
+        } else if clashes.is_empty() {
+            tracing::info!(mods = ?all, "mods: CPU job hooks kept, no mod has to do with that code. Set LARP_MODS_KEEP_JOB_HOOKS=0 to turn them off");
+        } else if keep.as_deref().is_some_and(asks_on) {
+            tracing::info!(mods = ?all, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        }
+        for name in off {
             // SAFETY: Windows guards its environment block; the switches are read later, when our changes go in.
             unsafe { std::env::set_var(name, "0") };
         }
     }
-    let _ = LOADED.set(loaded);
-}
-
-/// To an error while the game starts: that a mod may be behind it, if there is one.
-pub fn blamed(why: String) -> String {
-    with_mods(why, LOADED.get().map_or(&[], Vec::as_slice))
-}
-
-fn with_mods(why: String, loaded: &[String]) -> String {
-    if loaded.is_empty() {
-        return why;
+    if fastermp_pair(&loaded.mods) {
+        tequila_input::use_fastermp_keys();
+        tracing::info!("FasterMP: both DLLs loaded, F8/F9 reserved for FasterMP during gameplay");
     }
-    format!("{why}. These mods were loaded before, and one may have changed the game's program first: {}. Try without them", loaded.join(", "))
+    if has_kerosene(&loaded.mods) || module_loaded("Kerosene.asi") {
+        tracing::info!("mods: leaving F4 available for Kerosene during gameplay");
+    }
+    let _ = LOADED.set(loaded);
+    pending
+}
+
+/// To an error while the game starts: what of others' was loaded before it, if anything. (It need not be behind it.)
+pub fn blamed(why: String) -> String {
+    match LOADED.get() {
+        Some(loaded) => with_mods(why, loaded),
+        None => why,
+    }
+}
+
+fn with_mods(why: String, loaded: &Loaded) -> String {
+    let kinds = [("root proxies", &loaded.proxies), ("mods", &loaded.mods)];
+    let named: Vec<String> = kinds.iter().filter(|(_, names)| !names.is_empty()).map(|(kind, names)| format!("{kind}: {}", names.join(", "))).collect();
+    if named.is_empty() { why } else { format!("{why}. Loaded before failure ({})", named.join("; ")) }
 }
 
 /// Our changes that clash with most `.asi` mods. (Of Tequila's list `LARP_PHASE_AWARE_SPIN` is missing: there is no such change here.)
@@ -704,11 +1152,43 @@ fn asks_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
-/// Which of [`JOB_HOOKS`] are left out because a mod is loaded: those the player did not set, unless all are kept (`keep`) or only some are to go
+fn asks_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them. `later`:
+/// what waits for ViceHook and loads once ours are in.
+fn job_clashes(proxies: &[String], vise: bool, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
+    // (What these load in their turn is not known here.)
+    let mut why: Vec<String> = proxies.iter().map(|name| format!("{name} in Tequila's folder may load others")).collect();
+    if vise {
+        why.push("VISE loads plugins of its own".into());
+    }
+    why.extend(later.iter().map(|path| format!("{} loads after them, with ViceHook", file_name(path))));
+    let Some(code) = code else {
+        why.push("the game's program could not be compared".into());
+        return why;
+    };
+    why.extend(code.changed().map(|rva| format!("the engine's code for its jobs was changed (+{rva:#x})")));
+    why.extend(paths.iter().filter_map(|path| code.clash(path)));
+    why
+}
+
+/// Which of [`JOB_HOOKS`] are left out with the mods there are: none if nothing `clashes`, unless the player asks for it (`keep` 0, or a list in `only`).
+fn job_hooks_off(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>, clashes: bool) -> Vec<&'static str> {
+    if keep.is_some_and(asks_off) {
+        return quiet_job_hooks(value, None, None);
+    }
+    if !clashes && only.is_none_or(|list| list.trim().is_empty()) {
+        return Vec::new();
+    }
+    quiet_job_hooks(value, keep, only)
+}
+
+/// Which of [`JOB_HOOKS`] are left out because of a mod: those the player did not set, unless all are kept (`keep`) or only some are to go
 /// (`only`). `value` reads a switch.
 fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
-    if keep.is_some_and(|v| v.trim() == "1") {
-        tracing::info!("mods: our changes to the engine's jobs are kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+    if keep.is_some_and(asks_on) {
         return Vec::new();
     }
     let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
@@ -725,11 +1205,7 @@ fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, o
     }
     let named = named_job_hooks(only);
     let goes = |key: &&'static str| given(key).is_none() && !needed.contains(key) && named.as_ref().is_none_or(|n| n.contains(key));
-    let off: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(goes).collect();
-    if !off.is_empty() {
-        tracing::info!("mods: left out, as they clash with most mods: {} (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them, a name set to 1 that one)", off.join(", "));
-    }
-    off
+    JOB_HOOKS.iter().copied().filter(goes).collect()
 }
 
 /// Logs one mod event.
@@ -763,7 +1239,7 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOB_HOOKS, ModEvent, dirs_of, error_meaning, load_folders, load_from, quiet_job_hooks, with_mods};
+    use super::{JOB_HOOKS, Loaded, ModEvent, dirs_of, error_meaning, job_clashes, job_hooks_off, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -792,7 +1268,11 @@ mod tests {
     fn a_mod_leaves_out_what_clashes_with_mods_and_no_more() {
         let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
         assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
-        assert!(quiet_job_hooks(env(&[]), Some(" 1 "), None).is_empty());
+        for on in [" 1 ", "on", "True", "YES"] {
+            assert!(quiet_job_hooks(env(&[]), Some(on), None).is_empty(), "{on}");
+        }
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all")).is_empty());
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("TTAS_SPINFIX")).is_empty());
         // One that the player set stays as it is set, and empty is not set.
         let off = quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "1"), ("LARP_TTAS_SPINFIX", " ")]), None, None);
         assert!(!off.contains(&"LARP_JOB_FUTEX") && off.contains(&"LARP_TTAS_SPINFIX"));
@@ -808,6 +1288,36 @@ mod tests {
         assert!(quiet_job_hooks(env(&[]), None, Some("bogus")).is_empty());
     }
 
+    #[test]
+    fn only_a_clash_or_the_player_turns_the_job_hooks_off() {
+        let none = |_: &str| None;
+        // A harmless mod.
+        assert!(job_hooks_off(none, None, None, false).is_empty());
+        assert!(job_hooks_off(none, Some("1"), None, false).is_empty());
+        assert!(job_hooks_off(none, Some(" "), Some(" "), false).is_empty());
+        // One that clashes.
+        assert_eq!(job_hooks_off(none, None, None, true), JOB_HOOKS);
+        assert!(job_hooks_off(none, Some("1"), None, true).is_empty());
+        assert!(job_hooks_off(none, Some("on"), None, true).is_empty());
+        // The player's word, whatever the mod.
+        for clashes in [false, true] {
+            assert_eq!(job_hooks_off(none, Some("0"), None, clashes), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, Some(" off "), Some("TTAS_SPINFIX"), clashes), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, None, Some("TTAS_SPINFIX"), clashes), ["LARP_TTAS_SPINFIX"]);
+            assert_eq!(job_hooks_off(none, None, Some("all"), clashes), JOB_HOOKS);
+            let futex = |name: &str| (name == "LARP_JOB_FUTEX").then(|| "1".to_owned());
+            assert!(!job_hooks_off(futex, Some("0"), None, clashes).contains(&"LARP_JOB_FUTEX"));
+        }
+    }
+
+    #[test]
+    fn what_loads_others_or_cannot_be_compared_is_a_clash() {
+        let why = job_clashes(&["winmm.dll".into()], true, None, &[], &["mods/Map.asi".into(), "mods/xinput1_4.dll".into()]);
+        assert_eq!(why.len(), 5, "{why:?}");
+        assert!(why[0].contains("winmm.dll") && why[1].contains("VISE"));
+        assert!(why[2].starts_with("Map.asi loads after") && why[3].starts_with("xinput1_4.dll loads after"));
+    }
+
     /// Every name in the list is one that something here reads.
     #[test]
     fn what_a_mod_leaves_out_is_there() {
@@ -816,17 +1326,47 @@ mod tests {
     }
 
     #[test]
-    fn an_error_at_the_start_names_the_mods() {
-        assert_eq!(with_mods("it is another at +1".into(), &[]), "it is another at +1");
-        let said = with_mods("it is another at +1".into(), &["a.dll".into(), "b.asi".into()]);
-        assert!(said.starts_with("it is another at +1. ") && said.contains("a.dll, b.asi"));
+    fn external_input_mod_names_match_case_insensitively() {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi", "Native-TrueKeys.dll", "native_truekeys.dll"] {
+            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
+        }
+        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
+    }
+
+    #[test]
+    fn gameinput_lookup_requires_the_exact_ordinal_and_an_aligned_in_image_slot() {
+        use larp_pe::{ImportEntry, ImportModule, ImportSymbol};
+        let lookup = |dll: &str, symbol, iat_slot_rva| {
+            let entries = vec![ImportEntry { symbol, iat_slot_rva }];
+            super::gameinput_rva(&[ImportModule { dll: dll.into(), entries }], 0x2000)
+        };
+        let ordinal = ImportSymbol::Ordinal(1);
+        assert_eq!(lookup("GameInput.DLL", ordinal.clone(), 0x1ff8), Some(0x1ff8));
+        assert_eq!(lookup("notgameinput.dll", ordinal.clone(), 0x1000), None);
+        assert_eq!(lookup("gameinput.dll", ImportSymbol::Ordinal(2), 0x1000), None);
+        assert_eq!(lookup("gameinput.dll", ImportSymbol::Name { hint: 1, name: "#1".into() }, 0x1000), None);
+        for invalid in [0, 0x1001, 0x2000, 0xffff_fff8] {
+            assert_eq!(lookup("gameinput.dll", ordinal.clone(), invalid), None);
+        }
+    }
+
+    #[test]
+    fn an_error_at_the_start_names_root_proxies_and_mods_apart() {
+        let said = |proxies: &[&str], mods: &[&str]| {
+            let [proxies, mods] = [proxies, mods].map(|names| names.iter().map(|name| name.to_string()).collect());
+            with_mods("it is another at +1".into(), &Loaded { proxies, mods })
+        };
+        assert_eq!(said(&[], &[]), "it is another at +1");
+        assert_eq!(said(&["xinput1_4.dll"], &["a.dll", "b.asi"]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll; mods: a.dll, b.asi)");
+        assert_eq!(said(&["xinput1_4.dll", "winmm.dll"], &[]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll, winmm.dll)");
+        assert_eq!(said(&[], &["a.dll"]), "it is another at +1. Loaded before failure (mods: a.dll)");
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
         let folders = folders.into_iter().map(|f| (Vec::new(), f.into_iter().map(PathBuf::from).collect())).collect();
         let mut events = Vec::new();
         load_folders(
-            folders,
+            folders, &mut Default::default(),
             |p| if fail.iter().any(|f| p.ends_with(f)) { Err(126) } else { Ok(()) },
             |e| events.push(e),
         );
@@ -864,17 +1404,196 @@ mod tests {
     }
 
     /// A temporary folder, removed when dropped.
-    struct Temp(PathBuf);
+    pub(super) struct Temp(pub(super) PathBuf);
+
+    #[cfg(windows)]
+    #[test]
+    fn fastermp_v7_adapter_is_separate_and_never_replaces_files() {
+        let temp = Temp::new("fmp-v7");
+        let host = temp.write("mods/sixm_host.dll", "original host");
+        let client = temp.write("mods/sixm.dll", "original client");
+        let runtime = temp.0.join("native");
+        let path = super::stage_fmp_adapter(&runtime).unwrap();
+        assert_eq!(path, super::stage_fmp_adapter(&runtime).unwrap());
+        assert!(path.starts_with(runtime.join("tequila-fmp-v7")));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"MZ"));
+        std::fs::write(&path, "other file").unwrap();
+        assert!(super::stage_fmp_adapter(&runtime).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other file");
+        assert_eq!(std::fs::read(&host).unwrap(), b"original host");
+        assert_eq!(std::fs::read(&client).unwrap(), b"original client");
+    }
+
+    /// A restart from the menu inherits what the run before set for the adapter: a start without it must not go on with that.
+    #[cfg(windows)]
+    #[test]
+    fn fastermp_v7_restart_without_the_adapter_forgets_the_run_before() {
+        let temp = Temp::new("fmp-v7-restart");
+        let client = temp.write("mods/sixm.dll", "original client");
+        let dir = client.parent().unwrap();
+        let again = || {
+            // SAFETY: Windows only; no other test uses these two.
+            unsafe {
+                std::env::set_var("TEQUILA_FMP_V7_WORLD", "drawn");
+                std::env::set_var("SIXM_CLIENT_DLL", "stale adapter");
+            }
+            let prepared = super::prepare_fmp_adapter(dir);
+            assert!(std::env::var_os("TEQUILA_FMP_V7_WORLD").is_none());
+            assert_eq!(std::env::var_os("SIXM_CLIENT_DLL").map(PathBuf::from).as_ref(), Some(&client));
+            prepared
+        };
+        // The host cannot be read; it is another one; the layout is not the usual one.
+        assert!(again().is_err());
+        temp.write("mods/sixm_host.dll", "other host");
+        again().unwrap();
+        temp.write("mods/larp_freemode.dll", "");
+        again().unwrap();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("SIXM_CLIENT_DLL") };
+    }
+
+    /// The adapter as it is built and staged, loaded by Windows: it takes a table of version 4 and no other.
+    #[cfg(windows)]
+    #[test]
+    fn fastermp_v7_adapter_loads_and_takes_only_the_table_it_knows() {
+        use std::ffi::{CStr, c_char};
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::Mutex;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        extern "C" fn log(_: *const c_char, text: *const c_char) {
+            // SAFETY: the adapter's own text, which ends in a zero.
+            SAID.lock().unwrap().push(unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned());
+        }
+        // (Its size and version, then the log; the adapter reads no other entry before it has the client.)
+        let table = |size: u64, version: u64| {
+            let mut table = [log as *const () as u64; 23];
+            table[0] = size | version << 32;
+            table
+        };
+        assert!(std::env::var_os("TEQUILA_FMP_PAIR").is_none(), "the test is for a start without the pair's folder");
+        let temp = Temp::new("fmp-v7-table");
+        let path = super::stage_fmp_adapter(&temp.0).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a library of ours, whose two functions have these signatures; the tables outlive the calls.
+        unsafe {
+            let module = LoadLibraryW(wide.as_ptr());
+            assert!(!module.is_null(), "{}", std::io::Error::last_os_error());
+            let main: unsafe extern "C" fn(*const u64) = std::mem::transmute(GetProcAddress(module, c"larp_mod_main".as_ptr().cast()).expect("exported"));
+            let can_unload: extern "C" fn() -> bool = std::mem::transmute(GetProcAddress(module, c"larp_mod_can_unload".as_ptr().cast()).expect("exported"));
+            main(std::ptr::null());
+            main(table(184, 3).as_ptr());
+            main(table(176, 4).as_ptr());
+            assert!(SAID.lock().unwrap().is_empty());
+            main(table(184, 4).as_ptr());
+            assert_eq!(*SAID.lock().unwrap(), ["missing Tequila client directory"]);
+            assert!(can_unload());
+            FreeLibrary(module);
+        }
+    }
+
+    #[test]
+    fn fastermp_selects_one_pair_in_host_first_order() {
+        let temp = Temp::new("fmp-pair");
+        let dirs = [temp.0.join("mods"), temp.0.join("native").join("mods")];
+        temp.write("mods/sixm_host.dll", "");
+        temp.write("native/mods/sixm.dll", "");
+        temp.write("mods/ViceHook.dll", "");
+        temp.write("mods/Kerosene.asi", "");
+        assert!(super::fmp_pair_dir(&dirs).is_none());
+        temp.write("mods/sixm.dll", "");
+        let dir = super::fmp_pair_dir(&dirs).unwrap();
+        assert_eq!(dir, dirs[0]);
+        let pair = super::load_fmp_pair(&dir, |_| Ok(()));
+        assert_eq!(pair, ["sixm_host.dll", "sixm.dll"]);
+    }
+
+    #[test]
+    fn fastermp_then_vicehook_owns_kerosene_and_other_plugins() {
+        let temp = Temp::new("fmp-vicehook");
+        let dirs = [temp.0.join("mods"), temp.0.join("native").join("mods")];
+        let h = temp.write("mods/sixm_host.dll", "");
+        let c = temp.write("mods/sixm.dll", "");
+        let v = temp.write("mods/ViceHook.dll", "");
+        let k = temp.write("mods/Kerosene.asi", "");
+        let a = temp.write("mods/AddOn.dll", "");
+        let b = temp.write("native/mods/Other.dll", "");
+        let off = temp.write("mods/disabled/Sleep.dll", "");
+        temp.write("mods/load-order.txt", "Kerosene.asi\nViceHook.dll\nsixm.dll\nAddOn.dll\n");
+        temp.write("native/mods/SIXM_HOST.dll", "");
+        temp.write("native/mods/SixM.dll", "");
+        temp.write("native/mods/KEROSENE.ASI", "");
+        let mut calls = Vec::new();
+        let mut load = |p: &Path| { calls.push(p.to_owned()); Ok(()) };
+        let mut events = Vec::new();
+        let pair = super::load_fmp_pair(&super::fmp_pair_dir(&dirs).unwrap(), &mut load);
+        load_from(&mut Default::default(), &dirs, false, Some(pair.len()), load, |event| events.push(event));
+        assert_eq!(calls, [h, c, v.clone(), a, b]);
+        assert_eq!(events.iter().filter(|e| matches!(e, ModEvent::LeftToHost{..})).count(), 1);
+        assert!(events.contains(&ModEvent::LeftToHost { asi: k, host: v }));
+        assert!(events.contains(&ModEvent::Disabled(off)));
+        assert!(events.contains(&ModEvent::Summary { loaded: 5, failed: 0, disabled: 1 }));
+        assert!(super::has_kerosene(&["KeRosEne.ASI".into()]));
+        assert!(!super::has_kerosene(&pair));
+    }
+
+    #[test]
+    fn failed_fastermp_client_does_not_stop_vicehook_or_retry_duplicates() {
+        let temp = Temp::new("fmp-failure");
+        let dir = temp.0.join("mods");
+        temp.write("mods/sixm_host.dll", "");
+        temp.write("mods/sixm.dll", "");
+        let v = temp.write("mods/ViceHook.dll", "");
+        let k = temp.write("mods/Kerosene.asi", "");
+        let pair = super::load_fmp_pair(&dir, |p| if p.ends_with("sixm.dll") { Err(126) } else { Ok(()) });
+        assert!(!super::fastermp_pair(&pair));
+        let mut events = Vec::new();
+        load_from(&mut Default::default(), &[dir], false, Some(pair.len()), |p| { assert_eq!(p, v); Ok(()) }, |e| events.push(e));
+        assert_eq!(events, vec![
+            ModEvent::Loaded(v.clone()), ModEvent::LeftToHost { asi: k, host: v },
+            ModEvent::Summary { loaded: 2, failed: 1, disabled: 0 }
+        ]);
+    }
+
+    #[test]
+    fn fastermp_keeps_user_order_and_disabled_plugins_without_vicehook() {
+        let temp = Temp::new("fmp-plain");
+        let dir = temp.0.join("mods");
+        temp.write("mods/sixm_host.dll", "");
+        temp.write("mods/sixm.dll", "");
+        let a = temp.write("mods/a.dll", "");
+        let b = temp.write("mods/z.asi", "");
+        let off = temp.write("mods/disabled/Kerosene.asi", "");
+        temp.write("mods/load-order.txt", "z.asi\nsixm.dll\na.dll\n");
+        let mut events = Vec::new();
+        load_from(&mut Default::default(), &[dir], false, Some(2), |_| Ok(()), |e| events.push(e));
+        assert_eq!(events, vec![ModEvent::Loaded(b), ModEvent::Loaded(a), ModEvent::Disabled(off),
+            ModEvent::Summary { loaded: 4, failed: 0, disabled: 1 }]);
+    }
+
+    #[test]
+    fn only_a_current_host_result_ends_the_wait() {
+        let temp = Temp::new("fmp-log");
+        let p = temp.write("sixm-host.log", "previous run host: installed");
+        let mut trace = super::HostTrace::before(p);
+        let immediate = std::time::Duration::ZERO;
+        assert!(!super::wait_for_fmp(&mut trace, immediate));
+        temp.write("sixm-host.log", "current host: title verified, still waiting");
+        assert!(!super::wait_for_fmp(&mut trace, immediate));
+        temp.write("sixm-host.log", "current host: installed");
+        assert!(super::wait_for_fmp(&mut trace, immediate));
+    }
 
     impl Temp {
-        fn new(test: &str) -> Self {
+        pub(super) fn new(test: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tequila-mods-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Temp(dir)
         }
 
-        fn write(&self, name: &str, text: &str) -> PathBuf {
+        pub(super) fn write(&self, name: &str, text: &str) -> PathBuf {
             let path = self.0.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, text).unwrap();
@@ -891,7 +1610,7 @@ mod tests {
     fn from(dirs: &[&Path], fail: &[&str]) -> Vec<ModEvent> {
         let dirs: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
         let mut events = Vec::new();
-        load_from(&dirs, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
+        load_from(&mut Default::default(), &dirs, false, None, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
         events
     }
 
@@ -924,6 +1643,26 @@ mod tests {
                 ModEvent::Summary { loaded: 2, failed: 1, disabled: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn homestead_goes_before_the_saved_order_of_its_own_folder_only() {
+        let temp = Temp::new("homestead-order");
+        for name in ["one/a.dll", "one/b.dll", "one/Homestead.dll", "two/0.dll", "two/homestead.dll"] {
+            temp.write(name, "");
+        }
+        let file = temp.write("one/load-order.txt", "b.dll\na.dll\nhomestead.dll\n");
+        let dirs = ["one", "two"].map(|dir| temp.0.join(dir));
+        let loaded = |homestead_first| {
+            let mut names = Vec::new();
+            load_from(&mut Default::default(), &dirs, homestead_first, None, |_| Ok(()), |e| if let ModEvent::Loaded(p) = e { names.push(p.file_name().unwrap().to_str().unwrap().to_owned()) });
+            names
+        };
+        assert_eq!(loaded(false), ["b.dll", "a.dll", "Homestead.dll", "0.dll"]);
+        assert_eq!(loaded(true), ["Homestead.dll", "b.dll", "a.dll", "0.dll"]);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "b.dll\na.dll\nhomestead.dll\n");
+        // It failed: the others are loaded all the same.
+        assert_eq!(from(&[&dirs[0]], &["Homestead.dll"]).iter().filter(|e| matches!(e, ModEvent::Loaded(_))).count(), 2);
     }
 
     #[test]

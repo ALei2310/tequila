@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use tequila_overlay::Now;
@@ -10,9 +9,6 @@ use crate::settings;
 
 /// The tests of the imported menu want its keys.
 pub(in crate::panels) static OTHERS: AtomicBool = AtomicBool::new(false);
-/// (The panels are there once in a program.)
-static ONE: Mutex<()> = Mutex::new(());
-
 pub(in crate::panels) struct Theirs;
 
 impl Theirs {
@@ -92,7 +88,8 @@ fn max_rt_panel(state: &str, value: &str, badge: &str) {
 
 #[test]
 fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // (The panels and the settings are there once in a program.)
+    let _one = settings::alone();
     let folder = folder("max-rt");
     let file = folder.join("settings.ini");
     let original = "[picture]\nbeer_rr = on\nray_reconstruction = on\n";
@@ -101,6 +98,15 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
     max_rt_panel("Active: Ray Reconstruction gets the raw reflection rays.", "on", "active");
     max_rt_panel("Ready, not used in this picture.", "on", "ready");
     max_rt_panel("Waiting for Ray Reconstruction: turn it on to use Max Ray Tracing.", "Saved on", "inactive");
+    max_rt_panel(render::raw::LOW_VRAM, "Saved on", "paused");
+    let mut menu = menu::Menu::default();
+    menu.cursor[menu::PICTURE_PAGE] = menu.rows().iter().position(|&key| key == "ray_reconstruction").unwrap();
+    menu.scroll();
+    let panel = menu.panel(render::raw::LOW_VRAM);
+    let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+    assert_eq!(selected.spans[1].text, "Paused");
+    assert_eq!(selected.spans[2].text, "low VRAM");
+    assert!(panel.rows.iter().flat_map(|row| &row.spans).any(|s| s.text == render::raw::LOW_VRAM));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
 
     let blocked = original.replace("reconstruction = on", "reconstruction = off");
@@ -112,8 +118,57 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
 }
 
 #[test]
+fn exit_game_needs_a_second_press_and_never_writes_a_setting() {
+    let _one = settings::alone();
+    let folder = folder("exit-game");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nsomebodys_own = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut menu = menu::Menu::default();
+    let press = |menu: &mut menu::Menu, key| {
+        menu.poll(key, &[]);
+        menu.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    press(&mut menu, menu::LEFT);
+    assert_eq!(menu.page, menu::NATIVE_PAGE);
+    press(&mut menu, menu::UP);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "exit_game");
+    let value = |menu: &mut menu::Menu| {
+        let panel = menu.panel("");
+        let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+        assert_eq!(selected.spans[0].text, "Exit Game");
+        selected.spans[1].text.clone()
+    };
+    assert_eq!(value(&mut menu), "To desktop");
+    menu.poll(menu::CONFIRM, &[]);
+    menu.poll(menu::CONFIRM, &[]);
+    menu.poll(0, &[]);
+    assert_eq!(value(&mut menu), "Confirm exit?");
+    if pictures().is_some() {
+        seen("f10-exit-confirm", [1600, 900]);
+    }
+    press(&mut menu, menu::BACK);
+    assert!(menu.open);
+    assert_eq!(value(&mut menu), "To desktop");
+    for (away, back) in [(menu::DOWN, menu::UP), (menu::RIGHT, menu::LEFT), (f1::TOGGLE, f1::TOGGLE)] {
+        press(&mut menu, menu::CONFIRM);
+        press(&mut menu, away);
+        press(&mut menu, back);
+        assert_eq!(value(&mut menu), "To desktop");
+    }
+    press(&mut menu, menu::CONFIRM);
+    let mut requested = false;
+    menu.exit_action(menu::CONFIRM, |_| requested = true);
+    assert!(requested && !menu.open && !overlay::menu_shown());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("max-rt-change");
     let file = folder.join("settings.ini");
     std::fs::write(&file, "[picture]\nbeer_rr = off\nray_reconstruction = on\n").unwrap();
@@ -138,8 +193,9 @@ fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
 
 #[test]
 fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
+    use crate::panels::notice::take_brief;
     use tequila_input::pad_camera::{Bind, binding};
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("pad-camera");
     let file = folder.join("settings.ini");
     std::fs::write(&file, "[controls]\npad_first_person = off\nfirst_person = off\n").unwrap();
@@ -171,18 +227,37 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
             crate::panels::asked(tequila_input::Asked::FirstPersonSession);
             assert_eq!(crate::engine::first_person::on(), on);
             assert_eq!(pick("first_person"), Some(usize::from(on)));
+            assert_eq!(take_brief().as_deref(), Some(if on { "First person" } else { "Third person" }));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
         }
     }
+    // Turn off just the message and reload the file before using both shortcuts.
+    press(&mut menu, menu::DOWN);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "first_person_key");
+    press(&mut menu, menu::DOWN);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "camera_notice");
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, menu::RIGHT);
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!(pick("camera_notice"), Some(0));
+    if pictures().is_some() {
+        overlay::show(menu.panel(""));
+        seen("f10-camera-notice-off", [1600, 900]);
+        overlay::hide();
+    }
     press(&mut menu, f1::TOGGLE);
+    settings::load(file.clone());
+    assert_eq!(pick("camera_notice"), Some(0));
 
     // F7 saves asynchronously. A pad toggle before its writer finishes must
     // change the live view without changing the value F7 asked it to save.
     let writer = settings::hold_writes();
     settings::change_first_person();
     assert!(crate::engine::first_person::on());
+    assert_eq!(take_brief(), None);
     crate::panels::asked(tequila_input::Asked::FirstPersonSession);
     assert!(!crate::engine::first_person::on());
+    assert_eq!(take_brief(), None);
     assert_eq!(pick("first_person"), Some(0));
     drop(writer);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -195,7 +270,7 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
 
 #[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("own-menu");
     let file = folder.join("settings.ini");
     std::fs::write(&file, "[picture]\nsomebodys_own = 7\n").unwrap();
@@ -257,9 +332,112 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     std::fs::remove_dir_all(folder).ok();
 }
 
+/// Quality to Native and on through the others, by Enter and by F10 while the value is being chosen: what is seen is there after a restart.
+#[test]
+fn an_upscaler_mode_chosen_in_f10_is_there_after_a_restart() {
+    let _one = settings::alone();
+    let folder = folder("upscaler-mode");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nupscaler = dlss\nupscaler_mode = quality\nunchanged = 7\n";
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    let edit = || {
+        let mut m = menu::Menu::default();
+        press(&mut m, f1::TOGGLE);
+        m.cursor[menu::PICTURE_PAGE] = m.rows().iter().position(|&key| key == "upscaler_mode").unwrap();
+        press(&mut m, menu::CONFIRM);
+        m
+    };
+    let kept = || std::fs::read_to_string(&file).unwrap();
+    for by in [menu::CONFIRM, f1::TOGGLE] {
+        // (To the left of quality, one after the other.)
+        for (steps, word) in ["ultra quality", "native", "default", "ultra performance", "performance", "balanced"].into_iter().enumerate() {
+            std::fs::write(&file, original).unwrap();
+            settings::load(file.clone());
+            let mut m = edit();
+            for _ in 0..=steps {
+                press(&mut m, menu::LEFT);
+            }
+            assert_eq!(kept(), original, "not before it is confirmed");
+            press(&mut m, by);
+            assert_eq!(m.open, by == menu::CONFIRM);
+            assert_eq!(kept(), original.replace("= quality", &format!("= {word}")));
+            settings::load(file.clone());
+            assert_eq!(pick("upscaler_mode"), settings::named("upscaler_mode", word).unwrap(), "{word}");
+        }
+    }
+    // B leaves it as it was, and F10 writes nothing where nothing was chosen.
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = edit();
+    press(&mut m, menu::LEFT);
+    press(&mut m, menu::BACK);
+    assert_eq!((m.open, m.edit), (true, None));
+    press(&mut m, f1::TOGGLE);
+    let mut m = edit();
+    press(&mut m, f1::TOGGLE);
+    assert!(!m.open && kept() == original);
+    // What cannot be saved is said, not dropped: the menu stays.
+    let mut m = edit();
+    press(&mut m, menu::LEFT);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    press(&mut m, f1::TOGGLE);
+    assert!(m.open && m.note.as_ref().is_some_and(|note| note.contains("Could not save")));
+    press(&mut m, f1::TOGGLE);
+    assert!(!m.open);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn tracing_cycles_from_off_without_duplicate_defaults() {
+    let _one = settings::alone();
+    let folder = folder("tracing");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    let page = menu::PICTURE_PAGE;
+    assert_eq!(m.page, page);
+    for (key, values) in [
+        ("path_tracing", &["lite", "full", "off"][..]),
+        ("standalone_rtao", &["on", "off"][..]),
+    ] {
+        assert_eq!(pick(key), None);
+        m.cursor[page] = m.rows().iter().position(|&k| k == key).unwrap();
+        m.scroll();
+        m.show();
+        press(&mut m, menu::CONFIRM);
+        press(&mut m, menu::RIGHT);
+        press(&mut m, menu::BACK);
+        assert_eq!(pick(key), None);
+        for &value in values {
+            press(&mut m, menu::CONFIRM);
+            press(&mut m, menu::RIGHT);
+            press(&mut m, menu::CONFIRM);
+            assert_eq!(pick(key), settings::named(key, value).unwrap());
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains(&format!("{key} = {value}")));
+            assert!(saved.contains("unchanged = 7"));
+        }
+    }
+    press(&mut m, f1::TOGGLE);
+    std::fs::write(&file, original).unwrap();
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn native_visual_controls_preview_cancel_and_save_independently() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("native-visuals");
     let file = folder.join("settings.ini");
     let original = "[picture]\nunchanged = 7\n";
@@ -336,7 +514,7 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
 
 #[test]
 fn the_mouse_turns_pages_and_changes_rows() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("own-mouse");
     settings::load(folder.join("settings.ini"));
     let output = [2560, 1440];
@@ -363,6 +541,16 @@ fn the_mouse_turns_pages_and_changes_rows() {
     assert_ne!(pick(key), was, "{key}: the next one");
     own.clicked(Click { at: first, right: true });
     assert_eq!(pick(key), was, "{key}: and back");
+    let native = find(overlay::MenuHit::Tab(menu::NATIVE_PAGE)).expect("Native tab");
+    own.clicked(Click { at: native, right: false });
+    own.input(menu::UP, &[]);
+    own.input(0, &[]);
+    let at = find(overlay::MenuHit::Row(menu::VISIBLE - 1)).expect("Exit Game");
+    own.clicked(Click { at, right: false });
+    let confirms = |own: &mut Tequila| own.menu.panel("").rows.iter().flat_map(|row| &row.spans).any(|s| s.text == "Confirm exit?");
+    assert!(confirms(&mut own));
+    own.clicked(Click { at, right: true });
+    assert!(!confirms(&mut own) && own.menu.open);
     own.input(f1::TOGGLE, &[]);
     own.input(0, &[]);
     assert!(!overlay::menu_shown());
@@ -370,8 +558,8 @@ fn the_mouse_turns_pages_and_changes_rows() {
 }
 
 #[test]
-fn f9_shows_a_little_then_all_then_nothing() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+fn f9_shows_a_strip_then_a_little_then_all_then_nothing() {
+    let _one = settings::alone();
     let output = [3840, 2160];
     const GB: u64 = 1 << 30;
     tequila_overlay::tell(Now {
@@ -407,6 +595,9 @@ fn f9_shows_a_little_then_all_then_nothing() {
     run(700);
     overlay::lay(output);
     run(4000);
+    assert_eq!(seen("f9-strip", output).len(), off + 1);
+    more_figures();
+    run(1500);
     assert_eq!(seen("f9-small", output).len(), off + 1);
     more_figures();
     run(1500);
@@ -427,9 +618,95 @@ fn f9_shows_a_little_then_all_then_nothing() {
     assert_eq!(seen("alert-gone", output).len(), off);
 }
 
+/// The file once the thread that writes it is done.
+fn saved(file: &std::path::Path, line: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if text.lines().any(|l| l == line) {
+            return text;
+        }
+        assert!(Instant::now() < until, "no `{line}` in {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_overlays_mode_is_the_same_at_the_next_start() {
+    use perf::Size::{Full, Mini, Off, Simple};
+    let _one = settings::alone();
+    let folder = folder("overlay-mode");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "; mine\n[picture]\noverlay_mode = simple\nsomebodys_own = 7\n").unwrap();
+    settings::load(file.clone());
+    assert_eq!(perf::size(), Simple);
+    let mut own = Tequila { size: [1920, 1080], ..Tequila::default() };
+    for (mode, word) in [(Full, "full"), (Off, "off"), (Mini, "mini"), (Simple, "simple")] {
+        TOGGLES.fetch_add(1, Relaxed);
+        own.refresh(Instant::now(), false);
+        assert_eq!(perf::size(), mode);
+        let text = saved(&file, &format!("overlay_mode = {word}"));
+        assert!(text.starts_with("; mine\n") && text.contains("somebodys_own = 7"), "{text}");
+        // Another start, whatever was there before it.
+        perf::set_size(if mode == Off { Full } else { Off });
+        settings::load(file.clone());
+        assert_eq!(perf::size(), mode, "{word}");
+    }
+    // The menu's row says the same, and changes it at once.
+    assert_eq!(pick("overlay_mode"), settings::named("overlay_mode", "simple").unwrap());
+    settings::choose("overlay_mode", settings::named("overlay_mode", "full").unwrap()).unwrap();
+    assert_eq!(perf::size(), Full);
+    settings::choose("overlay_mode", None).unwrap();
+    assert_eq!(perf::size(), Off, "as the launcher says");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
+    let _one = settings::alone();
+    let folder = folder("overlay-key");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\noverlay_key = f6\n").unwrap();
+    settings::load(file.clone());
+    let is = crate::panels::is_overlay_key;
+    assert!(is(0x75) && !is(0x78));
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    m.page = menu::HDR_FX_PAGE;
+    let next = |m: &mut menu::Menu, key: &str| {
+        m.cursor[m.page] = m.rows().iter().position(|&k| k == key).unwrap();
+        m.scroll();
+        for what in [menu::CONFIRM, menu::RIGHT, menu::CONFIRM] {
+            press(m, what);
+        }
+    };
+    // F7 has the camera.
+    next(&mut m, "overlay_key");
+    assert!(is(0x77) && std::fs::read_to_string(&file).unwrap().contains("overlay_key = f8"));
+    // Freed (default, F7, Off), it is to be had, and the camera's no more.
+    next(&mut m, "first_person_key");
+    next(&mut m, "first_person_key");
+    assert!(!crate::panels::first_person_key());
+    settings::choose("overlay_key", settings::named("overlay_key", "f6").unwrap()).unwrap();
+    next(&mut m, "overlay_key");
+    assert!(is(0x76));
+    // Every row says its key as people do.
+    let panel = m.panel("");
+    assert!(panel.rows.iter().flat_map(|r| &r.spans).any(|s| s.text == "F7"));
+    press(&mut m, f1::TOGGLE);
+    std::fs::write(&file, "[picture]\n").unwrap();
+    settings::load(file);
+    assert!(is(0x78) && crate::panels::first_person_key());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn the_start_shows_how_many_pipelines_there_are() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let mut starts = Starts::default();
     assert!(!starts.look(100, 5, false, true), "a few come all the time");
     assert!(starts.look(100, 900, false, true) && starts.look(400, 600, false, true));

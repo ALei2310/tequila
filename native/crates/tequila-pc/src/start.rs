@@ -219,8 +219,11 @@ fn set_up() -> Result<Option<usize>, String> {
     tracing::info!("the PC: {}", panels::pc());
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
+    // (Mods may leave no long stretch of low addresses free.)
+    render::space::reserve_low_addresses_early();
     // (Others' changes go into the program as it is, before ours.)
-    mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    let vicehook_clients = mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    mods::truekeys::begin(&at.game, own.info.size_of_image);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));
@@ -229,13 +232,14 @@ fn set_up() -> Result<Option<usize>, String> {
     if let Some(which) = card_options(&at).adapter {
         render::choose_card(Some(which));
     }
-    rows::begins(base, image.info().size_of_image as usize);
+    rows::begins(base, image.info().size_of_image as usize, &at.data.join("menu_style.ini"));
     larp_core::i18n::initialize(None);
     panels::load(at.data.join("settings.ini"));
     trainer::rows::load(&at.data.join("settings.ini"));
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
+    engine::fast_startup::before_device(&is, base, image.info());
     let host = tequila_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
     // Only the recording setup touches the title image here. All later hooks must see the moved arrays.
     let began = Instant::now();
@@ -270,26 +274,39 @@ fn set_up() -> Result<Option<usize>, String> {
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;
+        // VISE initializes its bridge in parallel with device setup.
+        // Classic clients register before profile resolution and game entry.
+        vicehook_clients.finish();
         render::install(base, &places)?;
         panels::install();
         advice::begins();
         achievements::install(base, &game.storage);
-        achievements::pause::install(base, image.info().size_of_image as usize);
+        // (The game's own pause menu stays untouched unless asked for.)
+        if achievements::pause::asked() {
+            achievements::pause::install(base, image.info().size_of_image as usize);
+        }
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
         system::install(title::BUILD, base, game)?;
+        mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();
         scripthook::install(title::BUILD, base);
+        engine::fast_startup::install(&is, base, image.info())?;
         trainer::install(base);
         impulse::install();
+        // Classic weather clients must have had a chance to register first.
+        engine::install_weather(base)?;
+        tracing::info!("the engine: every change is in place");
         engine::finish(base, image.info());
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)
     system::census::install(&programs)?;
+    // The title imports are complete now, including Native sound and video.
+    mods::late_plugins::start(&image);
     system::ends_with_its_start();
     // (`tequila.exe` waits for this line: apps/larp/src/native.rs.)
     tracing::info!("everything is in place; the game begins");
@@ -329,6 +346,13 @@ fn crashes(at: &Folders, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_addresses_are_taken_before_mods_load() {
+        let source = include_str!("start.rs");
+        let at = |call: &str| source.find(call).unwrap();
+        assert!(at("render::space::reserve_low_addresses_early();") < at("mods::load_mods("));
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {

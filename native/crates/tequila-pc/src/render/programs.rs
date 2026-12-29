@@ -7,16 +7,25 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+
 use super::ahead::{Drawn, Wanted, may_fade};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
 use super::light;
+use super::objects;
 use super::pipelines::{KEPT, Made, Missing, Pipelines};
 use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+
+/// A PC of the kind on which the fewest states stay ([`super::pipelines::kept_with`]).
+fn small_pc() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| super::pipelines::kept_with(super::pipelines::memory_here()) == KEPT)
+}
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -26,6 +35,7 @@ pub(crate) struct Program {
     /// As drawn as a rule, and the form that leaves out pixels of each four ([`super::engine::quad_pixels`]).
     whole: Arc<Made>,
     quad: OnceLock<Arc<Made>>,
+    no_depth: OnceLock<Box<Program>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
@@ -34,15 +44,108 @@ pub(crate) struct Program {
     pub(crate) role: Option<super::recorder::estimate::Role>,
 }
 
+/// The form for draws while no depth buffer is bound ([`Programs::for_targets`]). None: it has no other than its own.
+pub(super) fn without_depth(of: &Pipeline) -> Option<Pipeline> {
+    let mut g = of.graphics.clone().filter(|g| g.depth_format != DXGI_FORMAT_UNKNOWN)?;
+    g.depth_format = DXGI_FORMAT_UNKNOWN;
+    g.depth.DepthEnable = false.into();
+    g.depth.StencilEnable = false.into();
+    g.depth.DepthBoundsTestEnable = false.into();
+    Some(Pipeline { graphics: Some(g), ..of.clone() })
+}
+
 /// The words the engine described an object with.
 pub(crate) type Describe = Box<dyn Fn(usize) -> Option<Arc<[u8]>> + Send + Sync>;
 
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
+// Keep the eight-way MRU search bounded. With one set a loop over nine
+// programs takes the shared index lock on every switch. Split that index too,
+// so misses on unrelated objects need not contend on the same reader count.
+const SET_BITS: u32 = 3;
+// Keep the shared index at eight shards. A recorder can cycle through more
+// than 64 programs across lists. Split each local set four ways so these
+// switches don't repeatedly take the shard lock and clone both shared Arcs.
+const RECENT_BITS: u32 = SET_BITS + 2;
+
+fn object_sets<T: Default>(count: usize) -> Box<[T]> {
+    std::iter::repeat_with(T::default).take(count).collect()
+}
+
+#[inline]
+fn object_set(object: usize, count: usize) -> usize {
+    // High bits of a product spread even regularly spaced, aligned addresses.
+    let bits = if count == 1 << RECENT_BITS { RECENT_BITS } else { SET_BITS };
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - bits)) & (count - 1)
+}
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Shard(RwLock<Map<usize, Known>>);
+
+/// A recorder never outlives its renderer. API addresses are recycled, so a hit
+/// counts only while no object was freed since its description was looked at
+/// ([`objects::freed`]). Otherwise look again. The description comes as another
+/// count of an Arc all recording threads share, too much for each draw.
+pub(super) struct Recent {
+    sets: Box<[[Option<Seen>; 8]]>,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        static FAST: OnceLock<bool> = OnceLock::new();
+        let fast = *FAST.get_or_init(|| super::dlss_inputs::says("LARP_PC_PSO_FAST_OPT"));
+        Self::new(super::pipelines::cache_opt(), fast)
+    }
+}
+
+struct Seen {
+    object: usize,
+    /// What [`objects::freed`] said before the description was looked at.
+    freed: u64,
+    program: Arc<Program>,
+}
+
+impl Recent {
+    fn new(optimized: bool, fast: bool) -> Self {
+        let count = match (optimized, fast) {
+            (false, _) => 1,
+            (true, false) => 1 << SET_BITS,
+            (true, true) => 1 << RECENT_BITS,
+        };
+        Self { sets: object_sets(count) }
+    }
+
+    #[inline]
+    pub(super) fn get(&mut self, programs: &Programs, object: usize) -> Option<&Arc<Program>> {
+        self.get_at(programs, object, objects::freed())
+    }
+
+    #[inline]
+    fn get_at(&mut self, programs: &Programs, object: usize, freed: u64) -> Option<&Arc<Program>> {
+        let bucket = object_set(object, self.sets.len());
+        let set = &mut self.sets[bucket];
+        let index = set.iter().position(|entry| entry.as_ref().is_some_and(|s| s.object == object));
+        let i = index.unwrap_or(set.len() - 1);
+        let seen = index.and_then(|i| set[i].as_mut());
+        if seen.as_ref().is_none_or(|s| s.freed != freed) {
+            let words = (programs.describe)(object)?;
+            match seen {
+                Some(s) if Arc::ptr_eq(&s.program.words, &words) => s.freed = freed,
+                _ => set[i] = Some(Seen { object, freed, program: programs.described(object, words)? }),
+            }
+        }
+        if i != 0 {
+            set[..=i].rotate_right(1);
+        }
+        set[0].as_ref().map(|s| &s.program)
+    }
+}
+
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
     describe: Describe,
-    by_object: RwLock<Map<usize, Known>>,
+    by_object: Box<[Shard]>,
     /// Compute programs in another form than the engine's own, by hash and form ([`super::raw`], [`super::raw_shadows`]).
     seconds: Map<(u64, u8), (Pipeline, Arc<Made>)>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
@@ -95,7 +198,12 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), seconds: Map::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Self::with_cache(pipelines, describe, wait, super::pipelines::cache_opt())
+    }
+
+    fn with_cache(pipelines: Pipelines, describe: Describe, wait: Duration, optimized: bool) -> Programs {
+        let by_object = object_sets(if optimized { 1 << SET_BITS } else { 1 });
+        Programs { pipelines, describe, by_object, seconds: Map::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// Writes down from now on what is drawn with.
@@ -125,7 +233,7 @@ impl Programs {
         match made.failed() {
             Some(why) => self.say(why),
             // (It may have gone because nobody wanted it for long.)
-            None => drop(self.pipelines.get(of, false)),
+            None => self.pipelines.request_again(made, of, false),
         }
         None
     }
@@ -143,16 +251,72 @@ impl Programs {
     /// `there`: so many were asked for this way already. Returned: how many are now.
     pub(crate) fn ahead(&self, before: &[Wanted], there: usize) -> usize {
         let room = (self.pipelines.most() * 3 / 4).saturating_sub(there);
-        before.iter().take(room).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
-        there + before.len().min(room)
+        let mut asked = 0;
+        let all = before.len().min(room);
+        for (of, quad) in before.iter().take(room) {
+            super::preload::will_come(all - asked);
+            // (What the least room holds comes in any case, the rest only as long as the PC has the memory.)
+            if there + asked >= KEPT * 3 / 4 && asked.is_multiple_of(32) && !self.memory_for_more() {
+                break;
+            }
+            drop(self.pipelines.prepare(of, *quad));
+            asked += 1;
+        }
+        super::preload::will_come(0);
+        there + asked
+    }
+
+    /// Waits until most of what was asked for is made, so that its memory counts, and says whether enough RAM and commit are left. If physical RAM
+    /// is short before the world is drawn and trimming is enabled, what the driver has of its own files in memory goes back first: it reads them
+    /// whole, gigabytes, and looks into little of it. (Not on a thread of a frame's.)
+    fn memory_for_more(&self) -> bool {
+        use super::pipelines::ROOMY;
+        use super::prepare::Headroom;
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let until = |waiting: u64| {
+            let began = Instant::now();
+            while self.pipelines.stats().waiting > waiting && began.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(32);
+        let free = Headroom::now();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = free
+            && now.ram < ROOMY
+            && !super::frames::world_drawn()
+            && crate::system::trim::enabled()
+            && last.is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+        {
+            until(0);
+            let mapped = crate::system::trim::the_drivers();
+            *last = Some(Instant::now());
+            let after = Headroom::now();
+            tracing::info!(
+                "PC renderer: {} MiB of memory ({} MiB commit) were free: the driver's files ({} MiB of them open) went back to Windows, now {} MiB ({} MiB commit) are",
+                now.ram >> 20,
+                now.commit >> 20,
+                mapped >> 20,
+                after.map_or(0, |h| h.ram) >> 20,
+                after.map_or(0, |h| h.commit) >> 20,
+            );
+            return has_headroom(after);
+        }
+        has_headroom(free)
+    }
+
+    /// Whether the forms that fade are made ahead as well: not on a PC of the smallest kind, though more may stay there now ([`super::pipelines::roomier`]).
+    fn fades_ahead(&self) -> bool {
+        self.pipelines.most() > KEPT && !small_pc()
     }
 
     /// The engine has just created what no list knows ([`super::met`]): made now, not when a draw stands still for it.
     pub(crate) fn soon(&self, of: &Pipeline) {
-        drop(self.pipelines.prepare(of, false));
-        if self.pipelines.most() > KEPT && may_fade(of) {
-            drop(self.pipelines.prepare(of, true));
+        // (Not behind the thousands a start makes ahead: it is drawn with in the next frames, and takes up to half a second.)
+        if self.fades_ahead() && may_fade(of) {
+            drop(self.pipelines.prepare_next(of, true));
         }
+        drop(self.pipelines.prepare_next(of, false));
         let named = [("compute", of.compute), ("mesh", of.mesh), ("vertex", of.vertex), ("pixel", of.pixel)];
         let named: Vec<_> = named.iter().filter_map(|(stage, hash)| hash.map(|h| format!("{stage} {h:016x}"))).collect();
         tracing::info!("PC renderer: a pipeline no list has is made as soon as it was created: {}", named.join(" with "));
@@ -162,7 +326,7 @@ impl Programs {
     /// engine wants its compute programs one after the other while it enters the world, and stands still for each: with nothing prepared before play
     /// that took minutes, three seconds for each large one, on one thread.
     pub(crate) fn at_once(&self, all: &[Pipeline]) -> usize {
-        let missing = |of: &&Pipeline| self.pipelines.missing(of, false).is_ok_and(|m| m != Missing::Nothing);
+        let missing = |of: &&Pipeline| self.pipelines.missing(of, false).is_ok_and(|(m, _)| !matches!(m, Missing::Nothing | Missing::Never));
         let mut some: Vec<&Pipeline> = all.iter().filter(missing).collect();
         if some.is_empty() {
             return 0;
@@ -203,8 +367,12 @@ impl Programs {
 
     /// What an API object of the engine's draws with. `None`: nobody knows it.
     pub(crate) fn of(&self, object: usize) -> Option<Arc<Program>> {
-        let words = (self.describe)(object)?;
-        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
+        self.described(object, (self.describe)(object)?)
+    }
+
+    fn described(&self, object: usize, words: Arc<[u8]>) -> Option<Arc<Program>> {
+        let by_object = &self.by_object[object_set(object, self.by_object.len())].0;
+        if let Some((w, p)) = by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
             && Arc::ptr_eq(w, &words)
         {
             return p.clone();
@@ -214,14 +382,14 @@ impl Programs {
                 let whole = self.pipelines.get(&of, false);
                 // What is drawn whole now fades sooner or later: its form for that is there by then, and nobody waits for it. (On a PC with memory enough:
                 // there are two states of it then.)
-                if self.pipelines.most() > KEPT && may_fade(&of) {
+                if self.fades_ahead() && may_fade(&of) {
                     let _ = self.pipelines.prepare(&of, true);
                 }
                 self.note(&of, false, &words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), no_depth: OnceLock::new(), samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -229,8 +397,40 @@ impl Programs {
                 None
             }
         };
-        self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
+        by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
+    }
+
+    /// D3D12 requires UNKNOWN when no DSV is bound. With no depth/stencil storage
+    /// the title's tests and writes are inactive. Keep the original PSO for draws
+    /// that bind the view again, including the read-only case.
+    pub(super) fn for_targets<'a>(&self, p: &'a Program, depth: bool) -> &'a Program {
+        if depth || p.of.graphics.as_ref().is_none_or(|g| g.depth_format == DXGI_FORMAT_UNKNOWN) {
+            return p;
+        }
+        p.no_depth.get_or_init(|| {
+            let of = without_depth(&p.of).unwrap_or_else(|| p.of.clone());
+            Box::new(Program {
+                whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(),
+                no_depth: OnceLock::new(), samples: p.samples, sample_mask: p.sample_mask, light: p.light, role: p.role,
+            })
+        })
+    }
+
+    /// The first use on a list always goes through want(), including after eviction.
+    /// A PSO already used by this very list is protected by the same lifetime as
+    /// that first use. Recheck the published state once, without changing its age.
+    pub(super) fn on_list<'a>(&self, p: &'a Program, quad: bool, previous: usize) -> Option<(&'a Arc<Made>, Option<usize>)> {
+        use windows::core::Interface;
+        if previous != 0 && super::hooks::opt2()
+            && let Some(made) = if quad { p.quad.get() } else { Some(&p.whole) }
+            && Arc::as_ptr(made) as usize == previous
+            && !light::left_out(p.light)
+            && let Some(state) = made.state()
+        {
+            return Some((made, Some(state.as_raw() as usize)));
+        }
+        self.ready(p, quad).map(|made| (made, None))
     }
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it.
@@ -252,14 +452,20 @@ impl Programs {
             return None;
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
-        let _ = self.pipelines.get(&p.of, quad);
+        self.pipelines.request_again(made, &p.of, quad);
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && made.comes(self.wait);
         self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
         if !there {
+            if let Some(of) = made.stuck() {
+                self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
+            } else if let Some(why) = made.failed() {
+                // (Whoever asks only once would else never hear why.)
+                self.say(why);
+            }
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
@@ -325,5 +531,230 @@ impl Programs {
             s.raised,
             super::meshtrim::line(),
         )
+    }
+}
+
+/// Minimum free Windows commit required alongside [`super::pipelines::ROOMY`] RAM before preloading more pipelines.
+const ROOMY_COMMIT: u64 = 4 << 30;
+
+fn has_headroom(free: Option<super::prepare::Headroom>) -> bool {
+    free.is_some_and(|f| f.ram >= super::pipelines::ROOMY && f.commit >= ROOMY_COMMIT)
+}
+
+#[test]
+fn more_pipelines_need_both_ram_and_commit_headroom() {
+    use super::pipelines::ROOMY;
+    use super::prepare::Headroom;
+    assert!(!has_headroom(None));
+    assert!(!has_headroom(Some(Headroom { ram: ROOMY - 1, commit: ROOMY_COMMIT })));
+    assert!(!has_headroom(Some(Headroom { ram: ROOMY, commit: ROOMY_COMMIT - 1 })));
+    assert!(has_headroom(Some(Headroom { ram: ROOMY, commit: ROOMY_COMMIT })));
+}
+
+#[test]
+fn recorder_sets_preserve_the_shard_mapping_and_rollback() {
+    let rc3 = Recent::new(true, false);
+    let fast = Recent::new(true, true);
+    assert_eq!(Recent::new(false, true).sets.len(), 1);
+    assert_eq!(rc3.sets.len(), 8);
+    assert_eq!(fast.sets.len(), 32);
+    for i in 0..4096 {
+        let address = i * 160usize;
+        let shard = address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SET_BITS);
+        assert_eq!(object_set(address, 1), 0);
+        assert_eq!(object_set(address, rc3.sets.len()), shard);
+        assert_eq!(object_set(address, fast.sets.len()) >> 2, shard);
+    }
+    let expected = match (super::pipelines::cache_opt(), super::dlss_inputs::says("LARP_PC_PSO_FAST_OPT")) {
+        (false, _) => 1,
+        (true, false) => 8,
+        (true, true) => 32,
+    };
+    assert_eq!(Recent::default().sets.len(), expected);
+}
+
+#[test]
+fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
+    use super::bindings::tests::{COMPUTE, Data};
+    use super::pack::tests::pack;
+    use super::pipelines::tests::compiled;
+
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let Some(code) = compiled("cs_6_0", "[numthreads(1,1,1)] void main() {}") else { return };
+    let pack = pack("recent-programs", &[(17, 3, 0, Data::of(COMPUTE).written(), code)]);
+    let words = || -> Arc<[u8]> { [&[1, 5][..], &17u64.to_le_bytes(), &[1]].concat().into() };
+    let descriptions = Arc::new(RwLock::new((0..9).map(|_| words()).collect::<Vec<_>>()));
+    let source = descriptions.clone();
+    let asked = Arc::new(AtomicU64::new(0));
+    let asks = asked.clone();
+    let programs = Programs::new(
+        Pipelines::new(&gpu.device, Arc::new(pack), 1).unwrap(),
+        Box::new(move |i| {
+            asks.fetch_add(1, Relaxed);
+            source.read().unwrap().get(i).cloned()
+        }),
+        Duration::from_secs(20),
+    );
+    let mut recent = Recent::new(false, true);
+    let first = recent.get_at(&programs, 0, 5).unwrap().clone();
+    for i in 1..8 {
+        recent.get_at(&programs, i, 5).unwrap();
+    }
+    assert!(Arc::ptr_eq(&first, recent.get_at(&programs, 0, 5).unwrap()));
+    recent.get_at(&programs, 8, 5).unwrap();
+    assert_eq!(recent.sets[0].each_ref().map(|s| s.as_ref().unwrap().object), [8, 0, 7, 6, 5, 4, 3, 2]);
+    // Nothing was freed: the nine were looked at once each, and a hit does not ask again.
+    assert!(Arc::ptr_eq(&first, recent.get_at(&programs, 0, 5).unwrap()));
+    assert_eq!(asked.load(Relaxed), 9);
+    // Something else was freed: each is looked at once more, where it stands, and is the same.
+    for _ in 0..3 {
+        assert!(Arc::ptr_eq(&first, recent.get_at(&programs, 0, 6).unwrap()));
+    }
+    assert_eq!(asked.load(Relaxed), 10);
+    // All nine fit across sets. Even after another object is freed, only
+    // the first access to each address has to revalidate its description.
+    let mut wide = Recent::new(true, false);
+    for generation in [5, 6] {
+        let before = asked.load(Relaxed);
+        for _ in 0..3 {
+            for i in 0..9 {
+                wide.get_at(&programs, i, generation).unwrap();
+            }
+        }
+        assert_eq!(asked.load(Relaxed) - before, 9);
+    }
+    // Recycle the most recent address, without an intervening lookup.
+    descriptions.write().unwrap()[0] = words();
+    let replaced = recent.get_at(&programs, 0, 7).unwrap().clone();
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    assert!(Arc::ptr_eq(&replaced, wide.get_at(&programs, 0, 7).unwrap()));
+    assert_eq!(recent.sets[0].each_ref().map(|s| s.as_ref().unwrap().object), [0, 8, 7, 6, 5, 4, 3, 2]);
+    assert!(Arc::ptr_eq(&replaced, &programs.of(0).unwrap()), "as without the recent ones");
+    // One that is gone, with nothing in its place, is not drawn with.
+    descriptions.write().unwrap().truncate(8);
+    assert!(recent.get_at(&programs, 8, 8).is_none());
+    assert!(wide.get_at(&programs, 8, 8).is_none());
+    // Freeing an object of the engine's is what has them looked at again.
+    recent.get(&programs, 0).unwrap();
+    let before = asked.load(Relaxed);
+    objects::tests::free_one();
+    recent.get(&programs, 0).unwrap();
+    assert_eq!(asked.load(Relaxed), before + 1);
+    let replaced = &replaced;
+    let (made, checked) = programs.on_list(replaced, false, 0).unwrap();
+    assert_eq!(checked, None);
+    let (_, rechecked) = programs.on_list(replaced, false, Arc::as_ptr(made) as usize).unwrap();
+    assert_eq!(rechecked.is_some(), super::hooks::opt2());
+
+    // A long cycle used to miss every time. Each new generation must still
+    // revalidate every address, even if nothing was evicted locally.
+    let mut fast = Recent::new(true, true);
+    descriptions.write().unwrap().resize_with(128, words);
+    for generation in [10, 11] {
+        let before = asked.load(Relaxed);
+        for _ in 0..3 {
+            for i in 0..128 {
+                fast.get_at(&programs, i, generation).unwrap();
+            }
+        }
+        assert_eq!(asked.load(Relaxed) - before, 128);
+    }
+    let old = fast.get_at(&programs, 127, 11).unwrap().clone();
+    descriptions.write().unwrap()[127] = words();
+    let new = fast.get_at(&programs, 127, 12).unwrap();
+    assert!(!Arc::ptr_eq(&old, new));
+    assert!(Arc::ptr_eq(new, &programs.of(127).unwrap()));
+    descriptions.write().unwrap().pop();
+    assert!(fast.get_at(&programs, 127, 13).is_none());
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+/// Time the recorder's program switch, readiness check and state/signature
+/// lookup. No compilation, command submission or thread creation in the timer.
+#[test]
+#[ignore = "eight-worker lookup microbenchmark, run with optimized tequila-pc and --nocapture"]
+fn recording_lookup_benchmark() {
+    use std::hint::black_box;
+    use std::sync::Barrier;
+    use super::bindings::tests::{COMPUTE, Data};
+    use super::pack::tests::pack;
+    use super::pipelines::tests::compiled;
+    use windows::core::Interface;
+
+    const THREADS: usize = 8;
+    const LOOKUPS: usize = 200_000;
+    const STRIDE: usize = 160;
+    let gpu = super::testgpu::Gpu::get().expect("benchmark requires D3D12");
+    let code = compiled("cs_6_0", "[numthreads(1,1,1)] void main() {}").expect("benchmark requires DXC");
+    let shaders: Vec<_> = (1..=128u64).map(|id| (id, 3, 0, Data::of(COMPUTE).written(), code.clone())).collect();
+    let pack = Arc::new(pack("program-lookup-bench", &shaders));
+    let words: Vec<Arc<[u8]>> = shaders.iter().map(|(id, ..)| [&[1, 5][..], &id.to_le_bytes(), &[1]].concat().into()).collect();
+    let caches = [false, true].map(|optimized| {
+        let words = words.clone();
+        let programs = Programs::with_cache(
+            Pipelines::new(&gpu.device, pack.clone(), 1).unwrap(),
+            Box::new(move |address| words.get(address / STRIDE - 1).cloned()),
+            Duration::from_secs(20),
+            optimized,
+        );
+        for i in 1..=shaders.len() {
+            let program = programs.of(i * STRIDE).unwrap();
+            assert_eq!(program.of.compute, Some(i as u64));
+            programs.ready(&program, false).unwrap();
+        }
+        programs
+    });
+
+    let measure = |optimized: bool, fast: bool, objects: usize, churn: bool| {
+        let start = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS).map(|worker| {
+                let (programs, start) = (&caches[usize::from(optimized)], &start);
+                scope.spawn(move || {
+                    let mut recent = Recent::new(optimized, fast);
+                    let mut held = None;
+                    let mut previous = 0;
+                    let mut lookup = |i: usize| {
+                        // Also exercise short runs of draws and unrelated object frees.
+                        let index = if churn { i / 4 } else { i };
+                        let object = black_box((1 + (worker + index) % objects) * STRIDE);
+                        let hit = if churn {
+                            recent.get_at(programs, object, (i / 256) as u64)
+                        } else {
+                            recent.get(programs, object)
+                        }.unwrap();
+                        // As in Recorder::program_of, hold a new Arc only on a switch.
+                        if held.as_ref().is_none_or(|p| !Arc::ptr_eq(p, hit)) {
+                            held = Some(hit.clone());
+                        }
+                        let (made, checked) = programs.on_list(held.as_ref().unwrap(), false, previous).unwrap();
+                        previous = Arc::as_ptr(made) as usize;
+                        let state = checked.unwrap_or_else(|| made.state().unwrap().as_raw() as usize);
+                        black_box((state, made.signature.as_ref().unwrap().as_raw()));
+                    };
+                    let warmup = if churn { 4 * objects } else { objects };
+                    (0..warmup).for_each(&mut lookup);
+                    start.wait();
+                    let began = Instant::now();
+                    (0..LOOKUPS).for_each(lookup);
+                    began.elapsed()
+                })
+            }).collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).max().unwrap()
+        })
+    };
+    for (objects, churn) in [(1, false), (8, false), (32, false), (64, false), (128, false), (128, true)] {
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for offset in 0..3 {
+                let mode = (round + offset) % 3;
+                samples[mode].push(measure(mode != 0, mode == 2, objects, churn));
+            }
+        }
+        let [single, rc3, fast] = samples.map(|mut times| {
+            times.sort_unstable();
+            times[times.len() / 2].as_secs_f64() * 1e9 / (THREADS * LOOKUPS) as f64
+        });
+        println!("{THREADS} workers, working set {objects}, churn={churn}: single {single:.2}, RC3 {rc3:.2}, fast {fast:.2} ns/lookup (aggregate), {:.2}x vs RC3", rc3 / fast);
     }
 }

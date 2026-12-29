@@ -3,14 +3,16 @@
 //! tequila.exe. Installing from archives and folders, and the check of each mod
 //! file, are in `mods/install.rs` and `mods/pe.rs`.
 
-mod install;
-mod pe;
+mod compat;
+pub(crate) mod library;
+pub(crate) mod install;
+pub(crate) mod pe;
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, TryLockError},
+    sync::{Mutex, MutexGuard, TryLockError},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,6 +23,8 @@ use crate::{Reply, config::Config, process, reply};
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModList {
+    compatibility: compat::Report,
+    library: library::Overview,
     dir: PathBuf,
     all_off: bool,
     /// `LARP_NO_MODS=1` is set, which the game inherits.
@@ -83,6 +87,13 @@ const ASI_HOSTS: [&str; 1] = ["vicehook.dll"];
 /// Held during a change: an install runs beside the other commands.
 static CHANGES: Mutex<()> = Mutex::new(());
 
+/// Waits until no change runs, and keeps others from starting.
+pub(crate) fn hold_changes() -> MutexGuard<'static, ()> {
+    CHANGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn mods_dir(config: &Config) -> Result<PathBuf> {
     Ok(process::runtime_dir(&config.paths.larp_exe)?.join("mods"))
 }
@@ -119,6 +130,8 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
         })
         .collect();
     Ok(ModList {
+        compatibility: compat::scan(&dir),
+        library: library::overview(&dir),
         all_off: larp_modman::is_all_off(&dir),
         env_off: larp_modman::env_off(),
         game_folder: larp_modman::game_folder_of(&dir),
@@ -292,4 +305,25 @@ pub fn open_mods_folder(config: Config) -> Reply<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+#[tauri::command]
+pub fn set_mod_profile(config: Config, id: String, enabled: bool) -> Reply<ModList> {
+    reply(change(&config, |dir| compat::toggle(dir, &id, enabled)))
+}
+
+#[tauri::command(async)]
+pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool)->Reply<InstallReport>{
+ reply((||{
+ let _operation=state.operations.try_lock().map_err(|_|anyhow::anyhow!("Another launcher operation is in progress"))?;
+ ensure!(!state.runner.busy() && !crate::native::running(),"Close the game before changing mods");
+ let (out,dir)=exclusive(&config,|dir|{
+  install::check_writable(dir)?;
+  let root=dir.parent().context("No installation")?;
+  library::recover(root)?;
+  if op=="add" { library::add(root,&sources,overwrite,None) }
+  else { Ok(install::Outcome{notes:library::action(root,&op,&id,&value)?,..Default::default()}) }
+ })?;
+ Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
+ })())
+}

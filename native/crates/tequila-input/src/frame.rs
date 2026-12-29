@@ -3,6 +3,8 @@
 //! Pads, keys and mouse are read at one moment, on the thread that makes the frame, when the engine asks for the first of them
 //! ([`crate::engine`]). Everything it asks afterwards is answered from that, so a press reaches the game in the very frame that reads it.
 
+mod menu_nav;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,7 +13,7 @@ use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, with_keys};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, merged, stand_in, with_keys};
 use crate::pad_bindings::Router;
 use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
@@ -22,6 +24,8 @@ use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, stre
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 /// ... and nothing of ours has the input.
 static THE_GAMES: AtomicBool = AtomicBool::new(false);
+/// The pads are the game's: its window is in front, or [`background_pads`] is on; and nothing of ours has the input.
+static THE_PADS: AtomicBool = AtomicBool::new(false);
 /// When the player last did something in the game's window: milliseconds by [`clock`] and one (0: nothing yet).
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +47,42 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn focused() -> bool {
     FOCUSED.load(Relaxed)
+}
+
+/// The pads stay the game's while another window is in front (`LARP_PAD_BACKGROUND=1`, off by default; as
+/// GIN TONIC AMERICA / VODKA play): the keyboard and the mouse still count only in the game's window.
+pub(crate) fn background_pads() -> bool {
+    match BACKGROUND.load(Relaxed) {
+        2 => {
+            let on = parse_background(std::env::var("LARP_PAD_BACKGROUND").ok().as_deref());
+            tracing::info!(on, "pads: {} (LARP_PAD_BACKGROUND)", if on { "the game keeps them while another window is in front" } else { "only while the game's window is in front" });
+            BACKGROUND.store(u8::from(on), Relaxed);
+            on
+        }
+        on => on == 1,
+    }
+}
+
+/// 0 off, 1 on, 2 not read yet.
+static BACKGROUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn parse_background(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// The pads in the background from now on (the menu's row: `1`/`0`).
+pub fn set_background_pads(word: &str) {
+    BACKGROUND.store(u8::from(parse_background(Some(word))), Relaxed);
+}
+
+/// Whether the pads reach the game now: its window is in front or [`background_pads`].
+pub(crate) fn pads_focused() -> bool {
+    focused() || background_pads()
+}
+
+/// Whether this frame's pad input is the game's.
+pub(crate) fn is_the_pads() -> bool {
+    THE_PADS.load(Relaxed)
 }
 
 /// Whether this frame's input is the game's: its window is in front, and nothing of ours has the input.
@@ -105,6 +145,76 @@ impl Shown {
     }
 }
 
+/// Enter, which the game's menus take from its own keyboard as they take A from a pad, whatever the bindings make of it.
+const ENTER: u8 = 0x0D;
+
+/// What of a frame's input confirms in the game's menus, a bit for each way there.
+const PAD_A: u8 = 1;
+const TYPED_A: u8 = 2;
+const RAW_ENTER: u8 = 4;
+
+/// A frame's input on its way to the game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Given {
+    pad: PadState,
+    typed: PadState,
+    keyboard: Keys,
+}
+
+impl Given {
+    fn confirms(&self) -> u8 {
+        let bit = |on, bit| if on { bit } else { 0 };
+        bit(self.pad.buttons & A != 0, PAD_A) | bit(self.typed.buttons & A != 0, TYPED_A) | bit(self.keyboard.has(ENTER), RAW_ENTER)
+    }
+
+    /// Of all that confirms the game gets `these`.
+    fn confirm_with(&mut self, these: u8) {
+        let with = |buttons, bit| if these & bit != 0 { buttons | A } else { buttons & !A };
+        self.pad.buttons = with(self.pad.buttons, PAD_A);
+        self.typed.buttons = with(self.typed.buttons, TYPED_A);
+        if these & RAW_ENTER != 0 {
+            self.keyboard.insert(ENTER);
+        } else {
+            self.keyboard.remove(ENTER);
+        }
+    }
+}
+
+/// The presses that confirm, from one frame to the next.
+#[derive(Default)]
+struct Confirms {
+    /// What the game had in the frame before.
+    before: u8,
+    /// Pressed for something of ours: the game's again only once it was let go. (A click's A outlasts the mouse's button.)
+    kept: u8,
+    /// Pressed in the frame before, and shown to the game in this one.
+    late: u8,
+    /// Where the mouse's cursor was.
+    cursor: [f32; 2],
+}
+
+impl Confirms {
+    /// What of `raw` the frame shows, and whether a press begins in it.
+    ///
+    /// The game selects what the cursor moved onto only while it makes the frame, so a click that comes with the move would be judged by what was
+    /// selected before. It waits for the next frame, and is in that one even if it is over by then.
+    fn step(&mut self, games: bool, raw: u8, cursor: [f32; 2], in_menu: impl FnOnce() -> bool) -> (u8, bool) {
+        let moved = std::mem::replace(&mut self.cursor, cursor) != cursor;
+        let late = std::mem::take(&mut self.late);
+        let late = if games { late } else { 0 };
+        self.kept &= raw;
+        let mut now = raw & !self.kept | late;
+        let mut new = now & !self.before;
+        if games && late == 0 && new != 0 && moved && in_menu() {
+            self.late = new;
+            now &= !new;
+            new = 0;
+        }
+        self.before = now;
+        (now, new != 0)
+    }
+}
+
 /// What is kept from one frame to the next.
 struct Reader {
     /// The PlayStation pads' waits are counted from here.
@@ -141,6 +251,8 @@ struct Reader {
     every_press: bool,
     /// The keyboard in the frame before.
     held: Keys,
+    confirms: Confirms,
+    menu_nav: menu_nav::MenuNav,
 }
 
 /// What all pads together read, and which kind of them the player is using.
@@ -174,6 +286,8 @@ impl Reader {
             out: false,
             every_press: false,
             held: Keys::default(),
+            confirms: Confirms::default(),
+            menu_nav: menu_nav::MenuNav::default(),
         }
     }
 
@@ -249,6 +363,42 @@ impl Reader {
         let buttons = self.buttons.pass_buttons(out, all.buttons & !OURS);
         if out { PadState::REST } else { PadState { buttons, ..all } }
     }
+
+    /// The pad the keys make: by the bindings, or without them by the fixed table until a pad was used.
+    fn typed(&self, bound: Option<PadState>, keyboard: Keys) -> PadState {
+        match bound {
+            Some(pad) => pad,
+            None if self.pad_used => PadState::REST,
+            None => fallback(keyboard),
+        }
+    }
+
+    /// Lets `first_look` see the frame before the game, and leaves in `given` what is the game's. `all` and `down` are what is held by hand.
+    fn look(
+        &mut self, given: &mut Given, (all, down): (PadState, Keys), games: bool, cursor: [f32; 2], in_menu: impl FnOnce() -> bool,
+        first_look: impl FnOnce(bool, bool) -> Look,
+    ) -> Look {
+        let raw = given.confirms();
+        // (A pad's own A goes by what is selected, not by the cursor: a mouse that moves a little meanwhile does not hold it up.)
+        let (now, new) = self.confirms.step(games, raw, cursor, || all.buttons & A == 0 && in_menu());
+        let look = first_look(new, raw != 0 || all.buttons & A != 0 || !down.is_empty());
+        match look {
+            Look::Games => given.confirm_with(now),
+            Look::Ours => {
+                // (What is held now is the game's again only once it was let go.)
+                *given = Given { pad: self.game_pad(true, all), typed: PadState::REST, keyboard: self.keys.pass(true, down) };
+                self.out = true;
+            }
+            Look::Menu => {
+                given.confirm_with(0);
+                given.pad.buttons |= MENU;
+            }
+        }
+        if look != Look::Games {
+            self.confirms = Confirms { before: 0, kept: raw, late: 0, ..self.confirms };
+        }
+        look
+    }
 }
 
 /// The PlayStation pads that SDL does not read.
@@ -270,9 +420,10 @@ pub(crate) fn watch() {
     const EVERY: Duration = Duration::from_millis(4);
     let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
         loop {
-            std::thread::sleep(EVERY);
+            // (Without a pad there is no press to miss.)
+            std::thread::sleep(pads::period(EVERY, playstation::connected() || pads::connected()));
             // (The frame reads for itself what it needs; it is not waited for.)
-            if is_the_games()
+            if is_the_pads()
                 && let Ok(mut reader) = READER.try_lock()
                 && let Some(reader) = reader.as_mut()
             {
@@ -292,6 +443,8 @@ pub(crate) fn next() -> Keys {
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
     THE_GAMES.store(focused && !out, Relaxed);
+    let pad_focus = focused || background_pads();
+    THE_PADS.store(pad_focus && !out, Relaxed);
 
     let mut guard = lock(&READER);
     let reader = guard.get_or_insert_with(|| Reader::new(None));
@@ -303,10 +456,12 @@ pub(crate) fn next() -> Keys {
     reader.camera(bind, playing);
     reader.pads = pads::read(&mut reader.xbox, &mut reader.connections);
     let now = reader.began.elapsed().as_micros() as u64;
-    let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
+    let Pads { all, used } = reader.pads(playstation::mode(), pad_focus && !pads::left_out(), now, playstation_pads);
     rumble::route(&reader.motors);
-    let games = focused && !out;
+    let games = pad_focus && !out;
     let used = used.or(reader.used.take().filter(|_| games));
+    let nav = if games { menu_nav::requested() } else { 0 };
+    reader.taps.consume(nav);
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
     let (all, asked) = reader.asks(out, all, Instant::now());
@@ -340,29 +495,51 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
-    menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    let reserved = reader.menu_nav.begin(nav, down);
+    let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
+    let refused = mnk::refused();
+    if !refused {
+        menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    }
     mnk::update_pad_cursor(all.pressed(), !down.is_empty());
+    mnk::update_external_cursor_lock(window);
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
-    let mut keyboard = held.without(keys::MOUSE);
-    let mut typed = match typed {
-        Some(typed) => typed.pad,
-        None if reader.pad_used => PadState::REST,
-        None => fallback(keyboard),
+    let raw_keyboard = raw.without(keys::MOUSE);
+    let typed = if crate::truekeys() {
+        if world || reader.pad_used { PadState::REST } else { stand_in(held.without(keys::MOUSE)) }
+    } else {
+        reader.typed(typed.map(|typed| typed.pad), held.without(keys::MOUSE))
     };
-    match crate::first_look((pad.buttons | typed.buttons) & A != 0, all.buttons & A != 0 || !down.is_empty()) {
-        Look::Games => {}
-        Look::Ours => {
-            // (What is held now is the game's again only once it was let go.)
-            (pad, typed, keyboard) = (reader.game_pad(true, all), PadState::REST, reader.keys.pass(true, down));
-            reader.out = true;
-            keys::forget_all();
-            THE_GAMES.store(false, Relaxed);
+    let mut given = Given { pad, typed, keyboard: raw_keyboard };
+    // A chained factory reads this frame's host state. Put its answers through
+    // the same confirmation filter as the built-in devices, only once a frame.
+    let hooked = games && crate::gameinput_shim::external_gameinput_hooked();
+    if hooked {
+        let (keyboard, controller) = through_mod(pad, raw_keyboard);
+        if let Some(keys) = keyboard {
+            given.keyboard = keys.without(keys::MOUSE);
         }
-        Look::Menu => pad.buttons |= MENU,
+        if let Some(controller) = controller {
+            given.pad = controller;
+            given.typed = PadState::REST;
+        }
     }
-    if !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
+    reader.menu_nav.filter(&mut given);
+    if nav & A != 0 {
+        reader.confirms.late = 0;
+    }
+    let in_menu = || crate::mouselook::ui_mode() == menumouse::UiMode::Menu;
+    let look = reader.look(&mut given, (all, down), games, menumouse::cursor_norm(), in_menu, crate::first_look);
+    if look == Look::Ours {
+        keys::forget_all();
+        THE_GAMES.store(false, Relaxed);
+    }
+    let Given { pad, typed, keyboard } = given;
+    if !hooked || look != Look::Games {
+        crate::gameinput_shim::publish(pad, keyboard);
+    }
+    if !refused && !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
         note_input(LastInput::KeyboardMouse);
     }
     lock(&SHOWN).next(with_keys(pad, &typed));
@@ -371,9 +548,19 @@ pub(crate) fn next() -> Keys {
     keyboard
 }
 
+/// The keys and the pad that an external GameInput hook makes of this frame's; `None` where it has nothing to say. A mod that never reads our pad has
+/// one of its own beside the player's controller, which goes on playing then.
+pub(crate) fn through_mod(pad: PadState, keyboard: Keys) -> (Option<Keys>, Option<PadState>) {
+    crate::gameinput_shim::publish(pad, keyboard);
+    let (keys, its) = crate::engine::external_readings().unwrap_or_default();
+    let chained = crate::gameinput_shim::pad_is_chained();
+    (keys, its.map(|its| if chained { its } else { merged(&[Some(pad), Some(its)]) }))
+}
+
 /// The frame could not be read: nothing is pressed in it.
 pub(crate) fn nothing() -> Keys {
     THE_GAMES.store(false, Relaxed);
+    crate::gameinput_shim::publish(PadState::REST, Keys::default());
     lock(&SHOWN).next(PadState::REST);
     Keys::default()
 }
@@ -386,6 +573,15 @@ pub(crate) fn show(pad: PadState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_pads_are_opt_in() {
+        assert!(!parse_background(None));
+        assert!(!parse_background(Some("")));
+        assert!(!parse_background(Some("0")));
+        assert!(parse_background(Some("1")));
+        assert!(parse_background(Some(" ON ")));
+    }
     use crate::pad::{B, X};
     use crate::playstation::Mode;
 
@@ -504,6 +700,129 @@ mod tests {
         assert_eq!(reader.game_pad(false, with(B)), stick);
         assert_eq!(reader.game_pad(false, stick), stick);
         assert_eq!(reader.game_pad(false, with(B)), with(B));
+    }
+
+    const STILL: [f32; 2] = [0.0; 2];
+
+    fn enter() -> Keys {
+        Keys::from_iter([ENTER])
+    }
+
+    fn typed_a() -> Given {
+        Given { pad: PadState::REST, typed: PadState { buttons: A, ..PadState::REST }, keyboard: Keys::default() }
+    }
+
+    /// One frame in a menu: what the game gets of `given`, and what was asked about it.
+    fn looked(r: &mut Reader, mut given: Given, down: Keys, cursor: [f32; 2], look: Look) -> (Given, (bool, bool)) {
+        let mut asked = None;
+        let all = given.pad;
+        r.look(&mut given, (all, down), true, cursor, || true, |confirms, held| {
+            asked = Some((confirms, held));
+            look
+        });
+        (given, asked.unwrap())
+    }
+
+    /// The keyboard's part of a frame, without bindings.
+    fn keyboard(r: &mut Reader, down: Keys) -> Given {
+        let keyboard = r.keys.pass(false, down);
+        Given { pad: PadState::REST, typed: r.typed(None, keyboard), keyboard }
+    }
+
+    fn nothing() -> Given {
+        Given { pad: PadState::REST, typed: PadState::REST, keyboard: Keys::default() }
+    }
+
+    #[test]
+    fn enter_confirms_after_a_pad_was_used_and_the_game_does_not_get_it_if_it_is_ours() {
+        for pad_used in [true, false] {
+            let mut r = Reader { pad_used, ..Reader::new(None) };
+            let given = keyboard(&mut r, enter());
+            assert_eq!(given.typed.buttons & A != 0, !pad_used);
+            assert_eq!(looked(&mut r, given, enter(), STILL, Look::Ours), (nothing(), (true, true)));
+            // Still held, it is no other press, and not the game's either.
+            let given = keyboard(&mut r, enter());
+            assert_eq!(looked(&mut r, given, enter(), STILL, Look::Games), (nothing(), (false, true)));
+            let given = keyboard(&mut r, Keys::default());
+            assert_eq!(looked(&mut r, given, Keys::default(), STILL, Look::Games), (nothing(), (false, false)));
+            // The next one is the game's if nobody else wants it.
+            let given = keyboard(&mut r, enter());
+            assert_eq!(looked(&mut r, given, enter(), STILL, Look::Games), (given, (true, true)));
+        }
+    }
+
+    #[test]
+    fn enter_that_is_bound_to_nothing_confirms_too() {
+        let mut r = Reader::new(None);
+        let given = Given { typed: r.typed(Some(PadState::REST), enter()), keyboard: enter(), ..nothing() };
+        assert_eq!(looked(&mut r, given, enter(), STILL, Look::Ours), (nothing(), (true, true)));
+    }
+
+    #[test]
+    fn keys_that_do_not_confirm_and_presses_of_the_games_pass_unchanged() {
+        let mut r = Reader { pad_used: true, ..Reader::new(None) };
+        let text: Keys = b"HI ".iter().copied().collect();
+        let given = Given { keyboard: text, ..nothing() };
+        assert_eq!(looked(&mut r, given, text, STILL, Look::Games), (given, (false, true)));
+        let given = Given { pad: PRESSED, typed: PadState { buttons: X, ..PadState::REST }, keyboard: text.or(enter()) };
+        assert_eq!(looked(&mut r, given, text, STILL, Look::Games), (given, (true, true)));
+        assert_eq!(looked(&mut r, given, text, STILL, Look::Games), (given, (false, true)), "held on");
+    }
+
+    #[test]
+    fn enter_is_a_press_of_its_own_while_a_is_held() {
+        let mut r = Reader::new(None);
+        assert_eq!(looked(&mut r, typed_a(), Keys::default(), STILL, Look::Games).1, (true, true));
+        assert_eq!(looked(&mut r, typed_a(), Keys::default(), STILL, Look::Games).1, (false, true));
+        let both = Given { keyboard: enter(), ..typed_a() };
+        assert_eq!(looked(&mut r, both, enter(), STILL, Look::Ours), (nothing(), (true, true)));
+    }
+
+    #[test]
+    fn a_click_that_is_ours_stays_ours_after_the_button_was_let_go() {
+        let mut r = Reader::new(None);
+        let none = Keys::default();
+        assert_eq!(looked(&mut r, typed_a(), none, STILL, Look::Ours), (nothing(), (true, true)));
+        // The click's A goes on for a moment: it counts as held, and the game sees none of it.
+        assert_eq!(looked(&mut r, typed_a(), none, STILL, Look::Games), (nothing(), (false, true)));
+        assert_eq!(looked(&mut r, nothing(), none, STILL, Look::Games), (nothing(), (false, false)));
+        assert_eq!(looked(&mut r, typed_a(), none, STILL, Look::Games), (typed_a(), (true, true)));
+        // The game leaves its menu by Menu alone.
+        let menu = Given { pad: PadState { buttons: MENU, ..PadState::REST }, ..nothing() };
+        assert_eq!(looked(&mut r, Given { keyboard: enter(), ..typed_a() }, none, STILL, Look::Menu).0, menu);
+    }
+
+    #[test]
+    fn a_click_waits_until_what_is_under_the_cursor_is_selected() {
+        let mut r = Reader::new(None);
+        let (none, there, on) = (Keys::default(), [0.2, 0.7], [0.3, 0.7]);
+        assert_eq!(looked(&mut r, typed_a(), none, there, Look::Games), (nothing(), (false, true)));
+        // One frame, even if the mouse moves on; and it is not lost if it was a short one.
+        assert_eq!(looked(&mut r, nothing(), none, on, Look::Games), (typed_a(), (true, false)));
+        assert_eq!(looked(&mut r, nothing(), none, on, Look::Games), (nothing(), (false, false)));
+        // A longer one is one press.
+        looked(&mut r, typed_a(), none, there, Look::Games);
+        assert_eq!(looked(&mut r, typed_a(), none, there, Look::Games), (typed_a(), (true, true)));
+        assert_eq!(looked(&mut r, typed_a(), none, on, Look::Games), (typed_a(), (false, true)));
+        looked(&mut r, nothing(), none, on, Look::Games);
+        // Without a move it does not wait, and nor does any press outside the menus.
+        assert_eq!(looked(&mut r, typed_a(), none, on, Look::Games), (typed_a(), (true, true)));
+        let mut c = Confirms::default();
+        assert_eq!(c.step(true, TYPED_A, there, || false), (TYPED_A, true));
+        // What waits is dropped when something of ours takes the input.
+        let mut c = Confirms::default();
+        assert_eq!(c.step(true, TYPED_A, there, || true), (0, false));
+        assert_eq!(c.step(false, 0, there, || true), (0, false));
+        assert_eq!(c.step(true, 0, there, || true), (0, false));
+    }
+
+    #[test]
+    fn a_pads_confirm_does_not_wait_for_the_cursor() {
+        let mut r = Reader::new(None);
+        let press = Given { pad: PadState { buttons: A, ..PadState::REST }, ..nothing() };
+        assert_eq!(looked(&mut r, press, Keys::default(), [0.2, 0.7], Look::Games), (press, (true, true)));
+        assert_eq!(looked(&mut r, press, Keys::default(), [0.3, 0.7], Look::Games), (press, (false, true)), "one press");
+        assert_eq!(looked(&mut r, nothing(), Keys::default(), [0.4, 0.7], Look::Games), (nothing(), (false, false)));
     }
 
     #[test]

@@ -498,4 +498,12 @@ export default {
   "Pick your %APPDATA%\\app.skuza.vodka folder to import.": "Chọn thư mục %APPDATA%\\app.skuza.vodka để nhập.",
   "Copy saves, mods, VISE plugins, settings,": "Sao chép tệp lưu, mod, plugin VISE, cài đặt,",
   ", and game paths/options from another TEQUILA folder (copy-only, automatic backup, keeps core runtimes & theme).": ", cùng đường dẫn/tùy chọn game từ một thư mục TEQUILA khác (chỉ sao chép, tự động sao lưu, giữ nguyên runtime lõi và chủ đề).",
+  "Mini": "Nhỏ gọn",
+  "Simple": "Đơn giản",
+  "Performance overlay mode": "Chế độ lớp phủ hiệu năng",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "Kích thước lớp phủ hiệu năng. Phím của nó cũng thay đổi mục này, và lần khởi động sau sẽ ghi nhớ. Tự động tuân theo công tắc Lớp phủ hiệu năng.",
+  "Performance overlay key": "Phím lớp phủ hiệu năng",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Chuyển lần lượt qua Tắt, Nhỏ gọn, Đơn giản và Đầy đủ. Khi đó phím sẽ không thực hiện tác vụ khác trong game. Tắt: không dùng phím.",
+  "First-person key": "Phím góc nhìn thứ nhất",
+  "Choose Off to free F7 for another action.": "Chọn Tắt để giải phóng F7 cho hành động khác.",
 } satisfies Record<string, string>

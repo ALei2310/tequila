@@ -9,6 +9,8 @@ pub mod advisor;
 mod canvas;
 #[path = "../../../../crates/larp-gpu/src/overlay/font.rs"]
 mod font;
+#[path = "../../../../crates/larp-gpu/src/overlay/minibar.rs"]
+mod minibar;
 #[path = "../../../../crates/larp-gpu/src/overlay/pagefile.rs"]
 mod pagefile;
 #[path = "../../../../crates/larp-gpu/src/overlay/perf.rs"]
@@ -239,6 +241,11 @@ pub(crate) fn hide_alert() {
 /// Whether the settings menu shows (its panel in the middle).
 pub fn menu_shown() -> bool {
     SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
+/// F9 can already be open while its worker is still preparing the first panel.
+pub fn any_visible() -> bool {
+    shown() || perf::panel_open()
 }
 
 /// Whether anybody sees how busy the card is: the F9 panel, the settings menu, or the advisor's bar that is always there. (Its alerts are of memory and
@@ -901,9 +908,26 @@ fn paint(place: Place, panel: &Panel, [width, height]: [u32; 2], room: Room) -> 
     }
 }
 
+/// Something of [`PAINTED`] may be there.
+static KEEPS: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_OVERLAY_HIDDEN_SKIP=0`: every place is looked at although no panel shows.
+fn hidden_skip() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| crate::optimization("LARP_OVERLAY_HIDDEN_SKIP"))
+}
+
 /// The panels that show now, painted for a picture of this size. What has not changed is not painted again. (Not for the thread that shows pictures:
 /// the menu takes tens of milliseconds at 3840x2160.)
 pub fn lay(size: [u32; 2]) -> Vec<Laid> {
+    if hidden_skip() && !shown() {
+        // (What was painted last goes, once.)
+        if KEEPS.swap(false, Ordering::AcqRel) {
+            PAINTED.iter().for_each(|painted| *painted.lock().unwrap_or_else(|e| e.into_inner()) = None);
+        }
+        return Vec::new();
+    }
+    KEEPS.store(true, Ordering::Release);
     let [width, height] = size;
     let shown = |place: Place| SLOTS[place as usize].shown.load(Ordering::Acquire);
     // (The menu says what limits the frames itself: no alert over the game while it is open.)
@@ -939,12 +963,17 @@ pub fn lay(size: [u32; 2]) -> Vec<Laid> {
         }
         let at = match place {
             Place::Middle => Some(((width - w) / 2, (height - h) / 2)),
-            Place::Corner => Some((inset, corner_y(width, height, w, h, inset, room.reserve_alert))),
+            Place::Corner => {
+                let top = corner_y(width, height, w, h, inset, room.reserve_alert);
+                Some(minibar::place(minibar::corner(), size, [w, h], inset, top))
+            }
             Place::Top => Some(((width - w) / 2, inset)),
             Place::Alert => alert_at(width, height, room, w, h, inset).map(|(_, x, y)| (x, y)),
         };
         let Some((x, y)) = at else { continue };
         match place {
+            // (In another corner it is in no alert's way.)
+            Place::Corner if minibar::corner() != [false; 2] => {}
             Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
             Place::Top => room.top_bottom = y + h,
             Place::Middle | Place::Alert => {}

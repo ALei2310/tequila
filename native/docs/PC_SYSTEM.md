@@ -83,6 +83,29 @@ The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its n
 Whatever goes wrong is said in the log, and in a window if there is nobody to read one. What tests ask for (`LARP_SCENE`, `LARP_PC_CENSUS`) comes in
 between and does nothing otherwise.
 
+### Fast Startup
+
+Native enables **Fast Startup** by default. Turn it off in the launcher's Game tab
+(`fastStartup`) or start with `LARP_FAST_STARTUP=0` to bypass the entire feature.
+Skip Intro Movies (`LARP_SKIP_INTRO`) still controls the videos. The separate
+`skip_start` setting still sends A periodically if explicitly enabled.
+
+On build 1.0.2.1 the first idle account screen continues once a player is signed
+in. An open account picker is left alone. Until the first load ends, only the
+controller-disconnected prompt gets an automatic answer. The opening camera
+must match both a name returned by the opening script and a scene it created
+under the loading picture. Only then can the two streaming waits be shortened.
+After loading, the hooks pass through for the rest of the process.
+
+Native reads small ranges of `shaders.rpf` from a temporary snapshot (about
+393 MiB on this build), released at the end of that load. An explicit
+`LARP_LOAD_POLL_US` takes precedence over the fast file polls. NVIDIA's
+Streamline and NGX readers can reuse a profile session during initialization
+when the driver export matches its file and is reachable. Native keeps its
+writable shader heap and ReBAR session separate. The log reports cache use.
+No VISE plugin or proxy DLL is needed. Remove the standalone Faster Startup
+mod before using the native version to avoid competing hooks.
+
 ## Settings
 
 `src/settings/`. One file, `settings.ini` beside the saves, with the keys and meanings it has always had, so other programs that share the saves
@@ -112,6 +135,9 @@ Open **F10**, go to **HDR & FX** and confirm a **First-person shortcut** to use 
 | `steam_grip` | Upper right grip on an SDL Steam controller |
 
 The shortcut changes the view for the current session. F7 still saves the view. Both use the same first-person FOV setting.
+
+To hide the “First person” and “Third person” messages for both shortcuts, turn off **Camera switch notice** in F10 next to **First-person shortcut** (`camera_notice = off`). The messages are on by default.
+
 A fully held trigger reserves the two button combinations for gameplay. After Square/X and Down toggle the view, both buttons must be released before either can act again.
 
 **The effects** (`engine/effects.rs`) are left out at their source, so that no work is done for them and no program of the game's is another one:
@@ -152,6 +178,9 @@ These Native changes are enabled by default. Set a switch to `0` before launch t
 | `LARP_PHONE_EXPOSURE` | Keep exposure adaptation running when the phone opens or closes. Other modifiers retain their reset. |
 | `LARP_BUFFER_DEADLINE` | Count the save buffer allowance in unpaused milliseconds. The original 100 frames at 30 FPS allow about 3.33 seconds at any frame rate. |
 | `LARP_BVH_LARGE_POOL` | Use the 1,024-entry moving-object pool on cards with at least 10 GiB of dedicated memory. Smaller cards and unknown capacities keep the original allocation. |
+| `LARP_RT_FAR_OBJECTS` | Opt-in (`1`; off by default from 0.8.1). Take moving objects (cars, people) into the ray-traced reflections from 1 degree of apparent size on, at every ray-tracing structure quality. The original is 2 degrees at Low and 1.5 from Medium to Ultra. |
+| `LARP_RT_STEADY_OBJECTS` | Cars and people at the edge of the ray-traced reflections stay in them. The engine drops an object from the ray-traced scene in one frame when its angular size falls below a fixed number, so the sway of a standing player's camera could take a parked car's reflection off a wet road and bring it back every second or so. With this, one that is in stays until it is 15 percent below that number. Nothing comes in earlier than before. |
+| `LARP_RT_ROOM` | More room for ray-tracing structures. At Low (what Series S has), a frame has room for as many corners of moving objects as at Medium: 3,145,728 instead of 1,048,576, for 40 MiB of the card's memory. Without it, cars can leave the ray-traced reflections while others are near the camera. At Medium and High, cards with at least 9 GiB get the pool Ultra has. |
 | `LARP_LOADING_FPS` | Limit loading and front-end screens to 60 FPS. Use 1 to 1000 to choose a limit or 0 to disable it. Gameplay, the pause menu, benchmarks and scripted runs retain their own pacing. |
 
 ## The trainer
@@ -231,6 +260,11 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
 - Everybody who touches the saves waits for those who asked before, updates under way included.
 - 256 MiB in all, 16 MiB in one update.
 - When the game ends, updates handed in have eight seconds to get to disk. (It takes some hundredths of a second.)
+- **A mod may ask to hear of the story's saves** (`system/story_events.rs`; the program's `tequila_story_subscribe_v1(listener, mode)`, 1 to register, 0 to
+  stop): `listener(what, slot, version, hash, hash)`, `what` 1 for a load the game has, 2 for a save that is on disk as a whole. The hash is the first 16
+  bytes of the BLAKE3 of `Save Game Data`, in slots `SARC0000` to `SARC9999`; what is shorter than 64 KiB is no story. Who registers late hears of the last
+  load at once. One mod at a time, one call after the other. A thread of its own calls it, so no save and no load waits for the mod; only at the end of the
+  game it has half a second to hear of the last save. Without a mod none of this happens.
 
 ### The game and its machine
 
@@ -429,7 +463,15 @@ swims in a river heard of no current.) The four questions it was never seen to a
 `system/movies.rs`. A library that comes with the game plays them. It is the processor's code alone. It is mapped beside the program and gets what it
 asks for from Windows, its memory from the engine's heap, and its threads from us.
 
-`skip_intro` has those before the world end as they begin (`system/skip.rs`); `skip_start` presses A until the world is there.
+`skip_intro` has the first film of a run, the one before the menu, end as it begins, and with `all` the menu's moving pictures too
+(`system/skip.rs`); `skip_start` presses A until the world is there. No other film is left out: the televisions of a saved game open theirs before the
+world is drawn, and the beginning of a new game does. Up to 0.7.2 those that play once were left out as well, and since the engine shows a film's
+pictures whether the library unpacked anything into them or not, they were green: the engine makes them of noughts, and nought for the colours is no
+gray but as far from it as it goes. `LARP_PC_SKIP_FIRST_FILM=0` has it so again.
+
+As the library is told of a film's pictures they are made black (`LARP_FILM_BLACK=0`: they are not), so that one that cannot be unpacked is dark.
+The classic version does the same (`crates/larp-hle/src/modules/bink.rs`). It leaves out the film before the menu by the game's own
+`-skipToIIS`, which touches no other.
 
 ## Input
 
@@ -455,6 +497,23 @@ threads' priority: `LARP_AUDIO_PRIORITY=0` leaves it at the usual one, `LARP_XMA
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds
 while there is no sound at all, and when the right output can be had again.
+
+The player may choose (launcher: Settings > Sound; the menu's Sound rows; `settings.ini`; after COROQ 1.5.1). With everything at its default nothing
+stands between the engine and Windows, and no thread of ours stays for it.
+
+| Key | Variable | Default | What it does |
+| --- | --- | --- | --- |
+| `audio_device` (and `audio_device_name`) | `LARP_AUDIO_DEVICE=<Windows' name for it>` | Windows' own | The output, at once. While it is gone the usual way above is gone, and the sound comes back to it by itself (`endpoint.rs`). |
+| `audio_volume` | `LARP_AUDIO_VOLUME=<0 to 100>` | 100% | The volume of the game's streams, at once (`level.rs`). It ends with them: nothing stays behind in Windows' mixer. |
+| `audio_mute_background` | `LARP_AUDIO_MUTE_BACKGROUND=1` | off | Silent while another program's window is in front. |
+| `audio_speakers` | `LARP_AUDIO_SPEAKERS=stereo`, `5.1` or `7.1` | auto | How many channels the output is said to have (`proxy.rs`). |
+| `audio_latency` | `LARP_AUDIO_LATENCY=low` or `safe` | auto | 2 frames of 512 samples decoded ahead, or 4 more than usual (43 ms). |
+| `audio_cores` | `LARP_AUDIO_CORES` | fast | As above, from the next start on. |
+| `audio_realtime` | `LARP_AUDIO_REALTIME=1` | off | The decoding threads are under "Pro Audio" too, a step below the mixer, from the next start on. |
+
+A 5.1 output whose surround loudspeakers are behind the listener gets the sound of the sides there (`LARP_AUDIO_51_REMAP=0`: not), and the four channels
+of a DualSense are taken for headphones, as two of them shake it. `LARP_AUDIO_PROXY=0` leaves every output as it is: then there is no choice of loudspeakers, volume
+or muting.
 
 ## What nobody has
 

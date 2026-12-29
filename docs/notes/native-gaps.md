@@ -59,7 +59,8 @@ settings: `larp-game` has a test that compares the two tables. Native has more b
 | `frame_generation`, `frame_generator` | same: DLSS, FSR and XeSS; 3x and 4x of DLSS as the card, its driver and the player's unlocker allow. Changed in play, not at the next start | `render/generate.rs`, `dlssg.rs`, `fsrfg.rs`, `xefg.rs`, `unlock.rs` |
 | `reflex`, `frame_warp`, `frame_warp_reach` | same | `render/reflex.rs`, `warp.rs` |
 | `depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, `heat_haze` | same, and at once: the classic version needs a new start for four of them | `engine/effects.rs` |
-| `texture_detail`, `draw_scale`, `crowd_density`, `traffic_density` | same | `engine/mod.rs`, `draw_distance.rs`, `crowds.rs` |
+| `texture_detail`, `draw_scale`, `crowd_density`, `traffic_density`, `yellow_filter` | same | `engine/mod.rs`, `draw_distance.rs`, `crowds.rs`, `color_filter.rs` |
+| `full_reflections` | same: three switches in the engine's table of reflection qualities, from the next start | `engine/ultra.rs` |
 | `first_person`, `first_person_fov`, `rain_fix` | same | `engine/first_person.rs`, `view_angle.rs`, `rain.rs` |
 | `panel_scale`, `panel_opacity`, `perf_alerts` | same | `panels/` |
 
@@ -78,7 +79,7 @@ folder of translated programs).
 | Performance alerts | same | `panels/` |
 | "Pipeline recovery" | not needed (P): in the classic version it only lets more threads compile | `larp-gpu/pipeline/make.rs` |
 | A safe mode | not in either version. When native cannot start, the classic one does, and says why | `apps/larp/src/native.rs` |
-| Mods (`.asi`, `.dll`, `winmm.dll` too) | same, and hooks of ours that most of them clash with are left out while one is loaded (`LARP_MODS_KEEP_JOB_HOOKS`, `LARP_MODS_DISABLE_JOB_HOOKS`). The script hook is native's only | `mods`, `engine/jobs.rs` |
+| Mods (`.asi`, `.dll`, `winmm.dll` too) | same, and hooks of ours that some of them clash with are left out while one of those is loaded (`LARP_MODS_KEEP_JOB_HOOKS`, `LARP_MODS_DISABLE_JOB_HOOKS`). The script hook is native's only | `mods`, `engine/jobs.rs` |
 | Folders beside `tequila.exe` (`dlss`, `fsr`, `xess`, `streamline`, `mfg`, `dlss-int8`, `ultrawide`) | same, from the folder `native` too | `render/libraries.rs` |
 | Too large counts of indirect work | not needed (M): the classic version bounds counts its emulation may have written wrongly. More than 65,535 groups are cut into parts in both | `render/parts.rs` |
 | Alerts, achievements, photo mode, language, saves | see [native-patch-parity.md](native-patch-parity.md) | |
@@ -108,7 +109,7 @@ of cores, small cards.
 | `LARP_RR_WATER`, `LARP_RR_CAMERA`, `LARP_RR_GBUFFER`, `LARP_RR_HIT`, `LARP_RR_TRANSLATION`, `LARP_RR_CUT_GUIDES`, `LARP_RR_FOLD_CLEAN`, `LARP_RR_HIT_ONE`, `LARP_RR_HIT_SHARED` | leave one part of Ray Reconstruction's inputs out | own way | the inputs are made by native's own passes; single parts cannot be left out | `render/rr.rs`, `rr_hit.rs` |
 | `LARP_RR_RAW_SURFACES`, `LARP_RR_RAW_GLASS_ALBEDO`, `LARP_RR_RAW_FAULT`, `LARP_RR_RAW_STAMP_VERDICT`, `LARP_RR_RAW_STOCK_ONLY`, `LARP_RR_RAW_WORDS` | trials of "Max Ray Tracing" | own way | `beer_rr` itself is the same row | `render/raw.rs`, `raw_title.rs` |
 | `LARP_RR_HOLD_FRAMES`, `LARP_RR_PREWARM_SR`, `LARP_DLSS_KEEP_SR` | what stands in for a picture Ray Reconstruction has no inputs for | same | the last clean picture for up to eight, then DLSS alone | `render/dlss.rs`, `rr.rs` |
-| `LARP_LOW_MEMORY`, `LARP_DLSS_SR_IDLE_RELEASE`, `LARP_RR_PLAIN_AHEAD` | which of DLSS's two models stay in memory | own way | `KEEPS_BOTH` and `UNWANTED`; `LARP_RR_FORCE` is the same | `render/dlss.rs`, `rr.rs` |
+| `LARP_LOW_MEMORY`, `LARP_DLSS_SR_IDLE_RELEASE`, `LARP_RR_PLAIN_AHEAD` | which of DLSS's two models stay in memory | own way | `KEEPS_BOTH` and `UNWANTED`; `LARP_RR_FORCE` is the same, as is `ray_reconstruction = force on` | `render/dlss.rs`, `rr.rs` |
 | `LARP_FRAME_WARP_BACKEND`, `_EDGE_PAD`, `_FG_FIELD`, `_INPUT_DELAY_MS`, `_ORBIT`, `_PITCH`, `_TRACE`, `_WITH_FG` | Frame Warp | same | the same programs by default | `render/warp.rs` |
 
 ### Pace, latency, generated pictures

@@ -155,6 +155,8 @@ pub(crate) fn tell_of_steps() {
 }
 
 /// One as a player reads of it.
+// (For a menu to show: the page has its own view of them so far.)
+#[allow(dead_code)]
 pub(crate) struct Shown {
     pub(crate) name: String,
     pub(crate) about: String,
@@ -174,6 +176,8 @@ fn progress() -> Progress {
 }
 
 /// All of them as they are; none if they are not kept.
+// (As [`Shown`].)
+#[allow(dead_code)]
 pub(crate) fn shown() -> Vec<Shown> {
     let now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(progress) = &*now else { return Vec::new() };

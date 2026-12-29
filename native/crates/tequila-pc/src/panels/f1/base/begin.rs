@@ -11,7 +11,6 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("aniso", "LARP_ANISO", &[]),
     ("tearing", "LARP_NO_TEARING", &[("0", "1"), ("1", "0")]),
     ("achievements", "LARP_ACHIEVEMENTS", &[]),
-    ("pause_entries", "LARP_PAUSE_ENTRIES", &[]),
     ("dlc_owned", "LARP_DLC_OWNED", &[]),
     ("record_guard", "LARP_RECORD_GUARD", &[]),
     ("recording_threads", "LARP_SUBRENDER_WORKERS", &[("title", "5")]),
@@ -25,6 +24,11 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("ds_lightbar", "LARP_DS_LIGHTBAR", &[]),
     ("ds_haptics", "LARP_DS_HAPTICS", &[]),
     ("haptics_gain", "LARP_HAPTICS_GAIN_DB", &[]),
+    ("haptics_boost", "LARP_HAPTICS_BOOST", &[]),
+    ("ds_trigger_boost", "LARP_DS_TRIGGER_BOOST", &[]),
+    ("ds_touchpad", "LARP_DS_TOUCHPAD", &[]),
+    ("ds_touch_speed", "LARP_DS_TOUCH_SPEED", &[]),
+    ("pad_background", "LARP_PAD_BACKGROUND", &[]),
     ("map_key_speed", "LARP_KEY_STICK_MENU", &[]),
 ];
 
