@@ -752,6 +752,26 @@ mod tests {
     }
 
     #[test]
+    fn a_loader_plugin_meets_the_copy_in_plugins() {
+        let bench = Bench::new();
+        let (plain, plugin) = (sample::dll(&[]), sample::loader_plugin());
+        bench.put(7, "1.0", &[("Cops.asi", &plain)], false).unwrap();
+        bench.write("plugins/Cops.asi", b"by hand");
+        let report = bench.put(7, "2.0", &[("Cops.asi", &plugin)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Cops.asi".into(),
+                owner: None
+            }]
+        );
+        assert!(bench.has("mods/Cops.asi"));
+        bench.put(7, "2.0", &[("Cops.asi", &plugin)], true).unwrap();
+        assert_eq!(bench.read("plugins/Cops.asi"), plugin);
+        assert!(!bench.has("mods/Cops.asi"));
+    }
+
+    #[test]
     fn two_mods_with_the_same_file_are_a_question_first() {
         let bench = Bench::new();
         let (one, two) = (sample::dll(&[]), sample::dll(&["KERNEL32.dll"]));

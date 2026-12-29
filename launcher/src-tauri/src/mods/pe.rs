@@ -319,6 +319,11 @@ pub mod sample {
         data
     }
 
+    /// [`vise`], for tests that may not name a loader.
+    pub fn loader_plugin() -> Vec<u8> {
+        vise()
+    }
+
     pub fn dll(imports: &[&str]) -> Vec<u8> {
         file(super::MACHINE_X64, super::FILE_IS_DLL, imports)
     }

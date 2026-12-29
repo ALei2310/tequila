@@ -634,6 +634,35 @@ pub(crate) fn installed_target(root: &Path, rel: &str) -> Result<PathBuf> {
     target(root, rel)
 }
 
+/// VISE loads its plugins from `plugins\`, so as on the Mods page an `.asi` it would load that
+/// lies in `mods\` itself goes there, with the settings named after it.
+pub(crate) fn send_to_plugins(items: &mut [Item]) -> Result<()> {
+    let loose = |rel: &str| {
+        let name = rel.strip_prefix("mods/")?;
+        (!name.contains('/')).then(|| name.to_owned())
+    };
+    let stem = |name: &str| name.rsplit_once('.').map(|(stem, _)| stem.to_lowercase());
+    let mut plugins = HashSet::new();
+    for item in items.iter() {
+        if let Some(name) = loose(&item.rel)
+            && has_extension(&name, &["asi"])
+            && super::pe::vise_plugin(&item.from)
+                .with_context(|| format!("{name} could not be read"))?
+        {
+            plugins.extend(stem(&name));
+        }
+    }
+    for item in items {
+        if let Some(name) = loose(&item.rel)
+            && has_extension(&name, &["asi", "ini", "json", "toml"])
+            && stem(&name).is_some_and(|stem| plugins.contains(&stem))
+        {
+            item.rel = format!("plugins/{name}");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
     let parent = target.parent().context("No folder to copy into")?;
     let missing: Vec<PathBuf> = parent

@@ -50,6 +50,9 @@ are refused.
 share them with another launcher for example. Links inside them are not written through. Keep
 linked folders on one drive: switching a marketplace mod off moves its files into `mods\`.
 
+An `.asi` that exports `vise_plugin_init` is installed into `plugins\`, by the marketplace as by
+**Add files…**, with the `.ini`, `.json` or `.toml` named after it.
+
 ## VISE
 
 The VISE runner appears under **Mods > Installed** in the launcher as a switch that is **off** by
