@@ -283,6 +283,7 @@ impl Bench {
             .cache
             .update(&view.config.id, |index| {
                 index.tried_at = Some(1);
+                index.synced_at = index.synced_at.map(|_| 1);
                 for own in &mut index.mods {
                     own.page_read_at = own.page_read_at.map(|_| 1);
                 }
@@ -693,6 +694,53 @@ fn a_repository_is_one_mod_with_its_releases() {
     assert_eq!(files, [("Camp-Lite", true), ("Camp-Lite", false)], "no trial version");
     assert_eq!(own.files[0].sha256, Some(hash));
     assert_eq!(own.history[0].notes_html, "<p>The fire gives light.</p>");
+}
+
+const ABOUT: &str = "/repos/someone/camp";
+const LIST: &str = "/repos/someone/camp/releases?per_page=30";
+
+/// A repository with one release, added from a stand-in for GitHub.
+fn repository() -> (Server, Http, Bench, SourceView) {
+    let releases = r#"[{"tag_name":"v1.0","published_at":"2026-12-01T00:00:00Z","assets":[{"url":"{url}/a/0","name":"Camp.zip","size":4}]}]"#;
+    let server = Server::start(&[
+        (ABOUT, json(r#"{"name":"camp","html_url":"https://github.com/someone/camp","description":"A tent","owner":{"login":"someone"},"topics":["tent"],"license":{"spdx_id":"MIT"}}"#)),
+        (LIST, json(releases)),
+    ]);
+    let http = Http::for_source(&server.url).unwrap().with_github_at(server.url.clone());
+    let bench = Bench::new();
+    let wanted = Wanted {
+        url: "https://github.com/someone/camp".into(),
+        ..Wanted::default()
+    };
+    let view = bench.sources.add(&http, &wanted).unwrap();
+    (server, http, bench, view)
+}
+
+#[test]
+fn a_repository_is_asked_less_often_and_a_failed_try_does_not_make_it_new() {
+    let (server, http, bench, view) = repository();
+    let id = &view.config.id;
+    let read_before = |seconds: u64| {
+        bench.sources.cache.update(id, |index| {
+            index.synced_at = Some(cache::now() - seconds);
+            index.tried_at = index.synced_at;
+        })
+    };
+    let stale = || bench.sources.views().unwrap()[0].stale;
+    read_before(sources::FRESH + 60).unwrap();
+    assert!(!stale());
+    read_before(sources::GITHUB_FRESH + 60).unwrap();
+    assert!(stale());
+
+    server.put(LIST, status(500, ""));
+    bench.sources.sync(&http, id, false).unwrap();
+    assert!(!stale(), "not asked again at once");
+    bench
+        .sources
+        .cache
+        .update(id, |index| index.tried_at = Some(cache::now() - sources::FRESH - 60))
+        .unwrap();
+    assert!(stale(), "but long before a list that was read");
 }
 
 // ------------------------------------------------------ from list to removal --

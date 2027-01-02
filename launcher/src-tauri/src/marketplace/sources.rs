@@ -27,6 +27,8 @@ use super::{
 const VERSION: u32 = 1;
 /// A source is asked again after this.
 pub const FRESH: u64 = 15 * 60;
+/// GitHub takes 60 requests an hour without a sign-in, so what it gave is kept longer.
+pub const GITHUB_FRESH: u64 = 3 * 3600;
 /// The lists that are read at once.
 const PAGES: usize = 3;
 /// A source that was read to its end is read that far again after this; until
@@ -208,16 +210,19 @@ impl Sources {
 
     pub fn view(&self, config: SourceConfig) -> SourceView {
         let index = self.cache.index(&config.id);
-        let tried = index.tried_at.unwrap_or(0);
         let now = now();
+        // (A clock set back must not keep a list for ever.)
+        let within = |at: Option<u64>, age: u64| at.is_some_and(|at| at <= now && now - at < age);
+        let keep = if config.format == Format::Github { GITHUB_FRESH } else { FRESH };
         SourceView {
             status: index.status,
             message: index.message.clone(),
             synced_at: index.synced_at,
             count: index.mods.len(),
             has_more: index.next.is_some(),
-            // (A clock set back must not keep a list for ever.)
-            stale: config.enabled && !(tried <= now && now - tried < FRESH),
+            // (A try that failed only puts off the next one: it does not make the list new.)
+            stale: config.enabled
+                && !(within(index.synced_at, keep) || within(index.tried_at, FRESH)),
             config,
         }
     }
