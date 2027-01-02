@@ -757,6 +757,42 @@ fn what_a_repository_says_of_itself_is_asked_once_a_day() {
     assert_eq!((server.asked(ABOUT), server.asked(LIST)), (2, 3));
 }
 
+#[test]
+fn a_repository_out_of_requests_waits_for_the_time_github_names() {
+    let (server, http, bench, view) = repository();
+    let reset = cache::now() + 1800;
+    server.put(
+        LIST,
+        status(403, "{}")
+            .header("x-ratelimit-remaining", "0")
+            .header("x-ratelimit-reset", &reset.to_string()),
+    );
+    let after = bench.sources.sync(&http, &view.config.id, false).unwrap();
+    assert_eq!((after.status, after.count), (HealthStatus::RateLimited, 1));
+    assert!(after.retry_at.is_some_and(|at| at.abs_diff(reset) <= 2), "{:?}", after.retry_at);
+
+    // A launcher started anew knows it from the index alone.
+    let (server, http, bench, view) = repository();
+    let id = &view.config.id;
+    let waits_until = |at: u64| {
+        bench.sources.cache.update(id, |index| {
+            index.synced_at = Some(1);
+            index.tried_at = Some(cache::now());
+            index.status = HealthStatus::RateLimited;
+            index.retry_at = Some(at);
+        })
+    };
+    waits_until(cache::now() + 600).unwrap();
+    assert!(!bench.sources.views().unwrap()[0].stale);
+    bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!(server.asked(LIST), 1);
+
+    waits_until(cache::now() - 1).unwrap();
+    assert!(bench.sources.views().unwrap()[0].stale);
+    let after = bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!((after.status, after.retry_at, server.asked(LIST)), (HealthStatus::Ok, None, 2));
+}
+
 // ------------------------------------------------------ from list to removal --
 
 fn listing(version: &str) -> Answer {
@@ -1180,7 +1216,7 @@ fn the_page_gets_the_names_it_reads() {
     assert_eq!(keys(&json["mods"][0]), item);
     assert_eq!(
         keys(&json["sources"][0]),
-        "addedAt count enabled endpoint format hasMore id message name stale status syncedAt url"
+        "addedAt count enabled endpoint format hasMore id message name retryAt stale status syncedAt url"
     );
     assert_eq!(json["sources"][0]["status"], "ok");
     let detail = detail_of(bench.detail("Camp"), "Example".into());

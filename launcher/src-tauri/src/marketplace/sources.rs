@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     adapters::{self, Found, Listing},
     cache::{Cache, Index, now, write_json},
-    fetch::{FetchError, Http, source_url},
+    fetch::{FetchError, Http, LONGEST_WAIT, source_url},
     types::{
         DefaultSourcesReport, Format, HealthStatus, ProbeResult, SourceConfig, SourceView,
         StoredMod, is_short_hash, short_hash,
@@ -214,15 +214,20 @@ impl Sources {
         // (A clock set back must not keep a list for ever.)
         let within = |at: Option<u64>, age: u64| at.is_some_and(|at| at <= now && now - at < age);
         let keep = if config.format == Format::Github { GITHUB_FRESH } else { FRESH };
+        let retry_at = index.retry_at.filter(|&at| at > now && at - now <= LONGEST_WAIT);
+        // (A try that failed only puts off the next one: it does not make the list new.)
+        let put_off = match index.retry_at {
+            Some(_) => retry_at.is_some(),
+            None => within(index.tried_at, FRESH),
+        };
         SourceView {
             status: index.status,
             message: index.message.clone(),
             synced_at: index.synced_at,
             count: index.mods.len(),
             has_more: index.next.is_some(),
-            // (A try that failed only puts off the next one: it does not make the list new.)
-            stale: config.enabled
-                && !(within(index.synced_at, keep) || within(index.tried_at, FRESH)),
+            stale: config.enabled && !(within(index.synced_at, keep) || put_off),
+            retry_at,
             config,
         }
     }
@@ -381,6 +386,10 @@ impl Sources {
     /// went wrong is kept with the source, not given back.
     pub fn sync(&self, http: &Http, id: &str, more: bool) -> Result<SourceView> {
         let config = self.get(id)?;
+        // (It said when it takes requests again: until then it is not asked, also after a restart.)
+        if self.view(config.clone()).retry_at.is_some() {
+            return Ok(self.view(config));
+        }
         let known = match config.format {
             Format::Github => self.cache.index(id).mods.first().cloned(),
             _ => None,
@@ -430,6 +439,10 @@ impl Sources {
             // (Half of what was wanted is no failure; the rest can be had later.)
             Some(error) if lists.is_empty() => self.cache.update(id, |index| {
                 index.tried_at = Some(now());
+                index.retry_at = match error {
+                    FetchError::RateLimited(until) => until,
+                    _ => None,
+                };
                 index.status = error.status();
                 index.message = Some(error.to_string());
                 // The end of the pages is not always marked.
@@ -500,6 +513,7 @@ impl Sources {
             }
             index.synced_at = Some(now);
             index.tried_at = index.synced_at;
+            index.retry_at = None;
             index.status = HealthStatus::Ok;
             index.message = None;
         })
