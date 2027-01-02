@@ -743,6 +743,20 @@ fn a_repository_is_asked_less_often_and_a_failed_try_does_not_make_it_new() {
     assert!(stale(), "but long before a list that was read");
 }
 
+#[test]
+fn what_a_repository_says_of_itself_is_asked_once_a_day() {
+    let (server, http, bench, view) = repository();
+    let id = &view.config.id;
+    let before = bench.sources.cache.index(id).mods[0].clone();
+    bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!((server.asked(ABOUT), server.asked(LIST)), (1, 2));
+    assert_eq!(bench.sources.cache.index(id).mods[0], before);
+
+    bench.later(&view);
+    bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!((server.asked(ABOUT), server.asked(LIST)), (2, 3));
+}
+
 // ------------------------------------------------------ from list to removal --
 
 fn listing(version: &str) -> Answer {

@@ -381,6 +381,10 @@ impl Sources {
     /// went wrong is kept with the source, not given back.
     pub fn sync(&self, http: &Http, id: &str, more: bool) -> Result<SourceView> {
         let config = self.get(id)?;
+        let known = match config.format {
+            Format::Github => self.cache.index(id).mods.first().cloned(),
+            _ => None,
+        };
         let start = if more {
             match self.cache.index(id).next.clone() {
                 Some(next) => next,
@@ -398,7 +402,7 @@ impl Sources {
             if lists.len() >= PAGES || read.contains(&url) {
                 break;
             }
-            match adapters::read(http, id, config.format, &url) {
+            match adapters::read(http, id, config.format, &url, known.as_ref()) {
                 Ok(list) => {
                     // The same mods once more: the site has no such page and
                     // shows another one in its place.
